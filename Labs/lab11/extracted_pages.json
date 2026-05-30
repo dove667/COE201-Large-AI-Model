@@ -1,0 +1,1607 @@
+[
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 1,
+    "text": "LAB 8: Introduction to AI Infrastructure\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 2,
+    "text": "Outline\nLLM Infrastructure: The Systems Bottleneck . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nThe GPU Execution Model . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 4\nProgramming in Triton . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 11\nAdvanced Operator Fusion with Triton . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 17\nLab 8 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 21\nCollege of Engineering, SUSTech 0 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 3,
+    "text": "LLM Infrastructure: The Systems Bottleneck\nWhy AI scaling requires us to go deeper than PyTorch."
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 4,
+    "text": "The Infrastructure Stack: Macro vs Micro\nScaling AI models requires engineering at two fundamentally different levels.\nMacro: The Cluster Level\n    \nDistributing across thousands of Nodes.\n• Context: How do nodes talk to each other?\n• Focus: Parallelism (Data/Tensor/Pipeline).\nMicro: The Device Level\n\nMaximize speed for a single chip.\n• Context: How do cores talk to Memory?\n• Focus: Operator Fusion.\nMacro-level scalability is built on the foundation of Single-Device Efficiency,\nwe focus on the latter in this lab.\nCollege of Engineering, SUSTech 2 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 5,
+    "text": "Efficiency Barriers: The Two Walls\n1. Compute-Bound\nLimit: Math Speed (TFLOPS)\nStatus: Cores at 100% capacity\nExample: Large MatMuls\n2. Memory-Bound\nLimit: Memory Bandwidth\nStatus: Cores are starving (idle)\nExample: Softmax, ReLU, LN\nLLM inference is almost exclusively bottlenecked by the Memory Wall.\nExample of the Memory Wall: Quick GeLU\n𝑦 = 𝑥 · 𝜎(1.702 · 𝑥)\n1 # 1. Compute sigma(1.702 * x), save to DRAM as temp_x\n Python\n2 # 2. Load x and temp_x from DRAM, multiply\n3 y = x * torch.nn.functional.sigmoid(1.702 * x)\nSolution: Operator Fusion\nCustom GPU kernels compute \neverything in faster on-chip \nmemory (SRAM), entirely by -\npassing slow memory (HBM)!\nCollege of Engineering, SUSTech 3 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 6,
+    "text": "The GPU Execution Model\nHow hardware actually processes your tensor."
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 7,
+    "text": "The Compute Engine: CPU vs GPU\nFeature CPU (Host) GPU (Device)\nArchitecture Complex ALUs + Large Cache Simple ALUs + High Bandwidth\nCore Count Few (e.g., 64), deeply optimized Thousands (e.g., 16k), dense\nEfficiency Low Latency (Sequential) High Throughput (Parallel)\nParadigm General Purpose Programming Matrix/Tensor Programming\nWhat actually happens when you call torch.matmul(A, B)  in Python?\nRuns on CPU (Host)\n1. Python API\ntorch.matmul(A, B) → 2. C++ Backend\nDispatches to hardware\n→\nRuns on GPU (Device) \n3. CUDA Kernel\nCompiled GPU ISA\nCollege of Engineering, SUSTech 5 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 8,
+    "text": "GPU Memory Hierarchy\nBefore optimizing our code, we must understand how memory is physically structured.\nHigh Bandwidth Memory (HBM)\n• Scope: Shared by all SMs on the device.\n• Capacity: Massive (e.g., 80GB on H100).\n• Speed: Relatively slow.\n• Usage: Stores the model weights and the \nentire KV Cache.\nShared Memory (SRAM)\n• Scope: Physically built onto a single SM.\n• Capacity: Tiny (usually  100KB per SM).\n• Speed: 20-30x faster than HBM.\n• Usage: Used for intermediate matrix \nmath to bypass total memory trips.\n1. LOAD\nSmall chunks from HBM → 2. COMPUTE\nRapidly inside SRAM → 3. STORE\nResults back to HBM\nCollege of Engineering, SUSTech 6 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 9,
+    "text": "GPU Memory Hierarchy\nMemory Hierarchy with Bandwidth & Memory Size\nCollege of Engineering, SUSTech 7 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 10,
+    "text": "Threads, Blocks, and Grids\nGPUs execute millions of tasks at once by mapping to this hardware hierarchy:\n1. Thread \nThe smallest unit executing an \ninstruction.\nMemory: Maps to an individ -\nual data element.\n2. Block \nA group of threads on one SM \n(Streaming Multiprocessor).\nMemory: Threads within a \nblock share fast SRAM.\n3. Grid \nA collection of blocks execut -\ning the entire algorithm/kernel \njob across the GPU.\nMemory: Full access to HBM.\nExample: Vector Addition of 1 Million elements\n• Grid = 1000 Blocks, process all 1M elements\n• Block = 1000 Threads, process 1000 elements each\n• Totally we have 1000 × 1000 = 1𝑀 threads, and each thread adds 1 element.\nCollege of Engineering, SUSTech 8 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 11,
+    "text": "GPU Architecture\nGPU Device\nGrid (Executes the Kernel)\nBlock 0 (Runs on 1 SM)\nThread 0 Thread 1 Thread 2 Thread 3\nThread 4 Thread 5 Thread 6 …\nShared Memory (SRAM)\nFast, Shared within Block\nBlock 1 (Runs on 1 SM)\nThread 0 Thread 1 Thread 2 Thread 3\nThread 4 Thread 5 Thread 6 …\nShared Memory (SRAM)\nFast, Shared within Block\n…\nGlobal Memory (HBM/DRAM)\nSlow, Large Storage capacity (e.g. 80GB), Accessible by all Blocks\nCollege of Engineering, SUSTech 9 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 12,
+    "text": "NVIDIA GA100 Chip Architecture\nFull GA100 Architecture\nGA100 have 128 SMs that independently execute blocks (jobs)\nSM (Streaming Multiprocessor)\nSM have independent SRAMCollege of Engineering, SUSTech 10 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 13,
+    "text": "Programming in Triton\nWriting your first GPU computation kernel."
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 14,
+    "text": "What is Triton?\nTriton is a modern language and compiler for writing efficient GPU code.\n1. Python-Based\nUses standard Python syntax. \nJust add the decorator!\nimport triton\n Python\n@triton.jit\ndef kernel(...):\n  ...\n2. Compiler\nTriton’s backend automati -\ncally compiles your Python \ncode down to highly opti -\nmized PTX/SASS GPU ma -\nchine code.\n3. Block-Level\n• CUDA targets 1 thread.\n• Triton targets 1 Block.\n• PyTorch targets the Grid.\nThe compiler handles how \nthread-level work!\nTriton has been widely used in industry LLMs.\nIt is now the core backend for vLLM, PyTorch 2.0+ and many projects.\nCollege of Engineering, SUSTech 12 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 15,
+    "text": "Pointers and Architecture\nA Triton kernel doesn’t receive standard PyTorch tensors with shape data; it receives \nraw memory pointers in DRAM.\n1 import triton\n Python\n2 import triton.language as tl\n3\n4 @triton.jit\n5 def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):\n6     # This function is executed by ONE BLOCK.\n7     # This block processes `BLOCK_SIZE` elements.\n8     pid = tl.program_id(axis=0)  # Which block is this, 0, 1, 2, ...?\n• x_ptr , y_ptr , output_ptr : Pointers to the start of input and output tensors in DRAM.\n• n_elements : Total number of items to process (used for bounds checking).\n• BLOCK_SIZE : Number of elements this block processes.\n• pid : The Block ID (0, 1, 2, …) assigned to this specific execution block.\nCollege of Engineering, SUSTech 13 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 16,
+    "text": "Calculating Offsets\nKernel runs per block, we need to calculate which elements this block should process:\n1     # Suppose BLOCK_SIZE = 1024\n Python\n2     # Block 0 handles offsets [0    ... 1023] in the input array\n3     # Block 1 handles offsets [1024 ... 2047] in the input array\n4     # ...\n5\n6     block_start = pid * BLOCK_SIZE\n7     offsets = block_start + tl.arange(0, BLOCK_SIZE)\n8     # tl.arange(0, 1024) gives an array [0, 1, 2, ..., 1023]\nArray Masking: What if n_elements  is 1000? Block 0 will try to read up to offset \n1023, causing a invalid memory access!\n1     # Only process elements that are within the bounds of the input array\n Python\n2     mask = offsets < n_elements\nCollege of Engineering, SUSTech 14 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 17,
+    "text": "Loading, Compute, and Storing\nLoad the data from DRAM arrays into on-chip SRAM, do the math, and write back.\n1     # Load data from DRAM to SRAM (with safety mask!)\n Python\n2     x = tl.load(x_ptr + offsets, mask=mask)\n3     y = tl.load(y_ptr + offsets, mask=mask)\n4\n5     # Do the math (done automatically in registers/SRAM)\n6     output = x + y\n7\n8     # Store back to DRAM\n9     tl.store(output_ptr + offsets, output, mask=mask)\nCollege of Engineering, SUSTech 15 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 18,
+    "text": "Launching the Kernel\nTo run the kernel, we define a grid (how many blocks to launch)  and call it from \nstandard PyTorch.\n1 def add(x: torch.Tensor, y: torch.Tensor):\n Python\n2     # First we need to allocate memory for the output on DRAM\n3     output = torch.empty_like(x)\n4     n_elements = output.numel()\n5     # Calculate grid size (ceiling division)\n6     # e.g., 2000 elements / 1024 = 2 blocks needed\n7     grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']),)\n8\n9     # Launch!\n10     # Choose block size (must be power of 32, for best performance)\n11     # The block size will be auto-tuned by Triton, 1024 is just a hint\n12     add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)\n13     return output\nTriton Auto-Tuning\nSince the optimal BLOCK_SIZE  \nis hardware-dependent, Triton’s \nautotune will benchmark multi -\nple configurations (e.g., 256 to \n1024) to find the fastest one auto-\nmatically at compile time.\nCollege of Engineering, SUSTech 16 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 19,
+    "text": "Advanced Operator Fusion with Triton\nHitting the theoretical limit of memory bandwidth."
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 20,
+    "text": "The Softmax Bottleneck\nStable Softmax: To prevent floating-point overflow, the numerically stable Softmax \nsubtracts the maximum value 𝑚 = max(𝑥) before exponentiation:\n𝑦𝑖 = exp(𝑥𝑖 − 𝑚)\n∑ exp(𝑥𝑗 − 𝑚)\n1   x_max = x.max(dim=1)      # [R] Read x\n Python\n2   safe_x = x - x_max        # [R] Read x,       [W] Write safe_x\n3   num = torch.exp(safe_x)   # [R] Read safe_x,  [W] Write num\n4   denom = num.sum(dim=1)    # [R] Read num\n5   return num / denom        # [R] Read num,     [W] Write y\n6                             # Total: 5 Reads + 3 Writes = 8 Accesses\nTotal Memory Operations: 8 HBM accesses for just one element (ignoring the much \nsmaller x_max  and denom  loading).\nCollege of Engineering, SUSTech 18 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 21,
+    "text": "Design Strategy: Row Parallelization\nTo fuse memory-bound ops, we must keep all intermediate data on-chip (SRAM).\nHowever, Softmax need to read the entire row to compute the max /sum .\n“Element-wise” Parallelism\nSimple Vector Operation (e.g. Vector Addition)\n• Mapping: 1 Block handles N Elements.\n• Problem: Threads cannot easily com -\nmunicate with neighbors.\n• Inefficiency: Must write to DRAM to \nshare intermediate results (Max/Sum).\n“Row-wise” Parallelism\nFused Softmax To be Implemented\n• Mapping: 1 Block handles 1 Full Row.\n• Advantage: Threads within a block \nshare high-speed SRAM.\n• Efficiency: Compute Max/Sum on-chip, \nnormalize, and store result once.\nTo implement fused softmax, we need to do row-wise parallelism.\nCollege of Engineering, SUSTech 19 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 22,
+    "text": "Triton Strategy: Row-wise Partitioning\nTo implement Fused Softmax, we map each Block (Program) to a Row in the matrix.\n1 @triton.jit\n Python\n2 def softmax_kernel(output_ptr, input_ptr, stride, n_cols, BLOCK_SIZE: tl.constexpr):\n3     # 1. Which row does this block process?\n4     row_idx = tl.program_id(0)\n5     # 2. Jump to the start of that row using 'stride'\n6     row_start_ptr = input_ptr + row_idx * stride\n7     # 3. Create pointer offsets for the entire row\n8     col_offsets = tl.arange(0, BLOCK_SIZE)\n9     input_ptrs = row_start_ptr + col_offsets\n10     # 4. Handle boundaries and Load to SRAM\n11     mask = col_offsets < n_cols\n12     row = tl.load(input_ptrs, mask=mask, other=-float('inf'))\n13     # --- Implement Softmax Logic ---\n14     # ...\n15     # --- Implement Store back to DRAM ---\n16     # ...\nCollege of Engineering, SUSTech 20 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 23,
+    "text": "Lab 8 Exercises\nGPU programming with Triton."
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 24,
+    "text": "Lab 8 Tasks\nTask 1: Triton Vector Addition (lab8_vector_add.py ) [70 points]\n• Implement the @triton.jit  kernel for mapping Z = X + Y .\n• Compute pointer offsets using tl.program_id  and tl.arange .\n• Safely load arrays using tl.load  with mask .\n• Implement the PyTorch wrapper function and call the kernel using [grid] .\nTask 2: Fused Softmax (lab8_bonus_softmax.py ) [Bonus]\n• Implement a fused Softmax to save DRAM roundtrips.\n• Learn to manage 2D row-based parallelization and tl.max /tl.sum  reductions.\n• Prove you can match PyTorch’s Softmax (CUDA) performance using Triton.\nThinking: Are there remained bottlenecks for Fused Softmax? (Hint: What problem does Online \nSoftmax solve?)\nCollege of Engineering, SUSTech 22 / 22"
+  },
+  {
+    "pdf_name": "lab8-infra-intro.pdf",
+    "page_no": 25,
+    "text": "Happy Coding!"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 1,
+    "text": "LAB 2: PyTorch\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 2,
+    "text": "Outline\nVectorization and Tensors . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nWhat is PyTorch? . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 6\nComputational Graph and Autograd . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 9\nBuild a Neural Network with PyTorch . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 15\nLab Tasks . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 21\nOther References . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 28\nCollege of Engineering, SUSTech 0 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 3,
+    "text": "Vectorization and Tensors"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 4,
+    "text": "Why Vectorization?\nThe Problem with Python Loops\n1 # Slow: Python loop with type checking at each step\n Python\n2 result = []\n3 for i in range(1000000):\n4     result.append(a[i] + b[i])\n5\n6 # Fast: Vectorized operations (C-level, contiguous memory)\n7 result = a + b  # 100x+ faster!\nWhy the difference?\n• Python loops: CPU synchronous execution, processing elements one by one.\n• Vectorized operations: Hardware-level parallelism for simultaneous execution.\nCollege of Engineering, SUSTech 2 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 5,
+    "text": "Even Better on GPU\nGPUs have thousands of cores designed for parallel computation:\nCPU GPU\nCores 8-16 thousands\nBest for Sequential tasks Parallel tasks\nExample Web browsing, Office apps Matrix multiplication\nVectorized code → GPU can process thousands of elements simultaneously\nCollege of Engineering, SUSTech 3 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 6,
+    "text": "What is a Tensor?\nTo leverage vectorization, we need a data structure that stores data in contiguous \nblocks of memory.\nTensor dimensions:\n• Scalar (0-D): single value\n• Vector (1-D): list of values\n• Matrix (2-D): table of values\n• Tensor (N-D): N-dimensional array\nTensor = multi/any-dimensional array designed for vectorized operations.\nCollege of Engineering, SUSTech 4 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 7,
+    "text": "Tensor Operations\n1 # Creating tensors\n Python\n2 x = torch.zeros(3, 3)        # All zeros\n3 x = torch.ones(3, 3)         # All ones\n4 x = torch.randn(3, 3)        # Random normal distribution\n5 x = torch.arange(0, 10, 2)   # [0, 2, 4, 6, 8]\n6\n7 # Basic operations (element-wise)\n8 a = torch.tensor([1., 2., 3.])\n9 b = torch.tensor([4., 5., 6.])\n10 print(a + b)      # tensor([5., 7., 9.])\n11 print(a * b)      # tensor([4., 10., 18.])\n12 print(a @ b)      # tensor(32.) - dot product\n13\n14 # Reshaping\n15 x = torch.arange(12)\n16 x = x.reshape(3, 4)   # 3 rows, 4 columns\n17 x = x.view(2, 6)      # Different shape, same data\nCollege of Engineering, SUSTech 5 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 8,
+    "text": "What is PyTorch?"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 9,
+    "text": "PyTorch Overview\nPyTorch: A Deep Learning Framework\nPyTorch is a tensor library with two key features:\n1. GPU Acceleration - Run computations on NVIDIA (and others) GPUs\n2. Automatic Differentiation - Compute gradients automatically\n1 import torch\n Python\n2\n3 # Check if GPU is available\n4 print(torch.cuda.is_available())  # True if GPU available\n5\n6 # Move tensor to GPU\n7 x = torch.randn(1000, 1000)\n8 x_gpu = x.to('cuda')  # or x.cuda()\n9\n10 # Computation happens on GPU\n11 y_gpu = x_gpu @ x_gpu.T\nCollege of Engineering, SUSTech 7 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 10,
+    "text": "NumPy vs PyTorch\nBoth are vectorization libraries for fast numerical computation. PyTorch adds fea -\ntures for deep learning:\nFeature NumPy PyTorch\nVectorization ✅ ✅\nGPU Support ❌ ✅\nAuto Gradient ❌ ✅\nNeural Network Modules ❌ ✅ (nn.Module )\nOptimizers ❌ ✅ (torch.optim )\nCollege of Engineering, SUSTech 8 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 11,
+    "text": "Computational Graph and Autograd"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 12,
+    "text": "Understanding Autograd\nBackpropagation: The Core of Deep Learning\nHow do neural networks learn? In one iteration:\n1. Forward pass: Input → Network → Prediction\n2. Compute loss: Measure how far off the prediction is from the truth.\n3. Backward pass: Compute the gradients of the loss with respect to all weights.\n4. Update weights (Optimization): Adjust weights in the opposite direction of the \ngradient to minimize the loss.\nBackpropagation (step 3) is the algorithm that makes deep learning possible.\n• It efficiently computes gradients for millions of parameters.\n• Without it, training deep neural networks would be computationally impossible.\nCollege of Engineering, SUSTech 10 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 13,
+    "text": "Chain Rule: The Math Behind Backprop\nTo compute gradients through a chain of operations, we use the chain rule:\n𝑑𝑦\n𝑑𝑥 = 𝑑𝑦\n𝑑𝑧 ⋅ 𝑑𝑧\n𝑑𝑥\nExample: Given 𝑦 = 𝑧2, 𝑧 = 𝑥+ 2. If 𝑥= 3, calculate 𝑑𝑦\n𝑑𝑥.\nForward pass:\n• Given 𝑥= 3\n• Then 𝑧 = 𝑥+ 2 = 5\n• Finally 𝑦 = 𝑧2 = 25\nBackward pass:\n• 𝑑𝑦\n𝑑𝑧 = 2𝑧 = 10\n• 𝑑𝑧\n𝑑𝑥 = 1\n• 𝑑𝑦\n𝑑𝑥 = 10 × 1 = 10\nHow can we track these operations and compute gradients automatically?\nCollege of Engineering, SUSTech 11 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 14,
+    "text": "Computational Graph\nA computational graph is a Directed Acyclic Graph (DAG) that tracks a sequence of \noperations.\nSame example: input 𝑥, then 𝑧 = 𝑥+ 2, and output 𝑦 = 𝑧2.\n    x ──┐\n        ├──► (+) ──► z ──► (^2) ──► y\n    2 ──┘\nSo now we know how the data flows:\n• Forward pass: Build the graph, input 𝑥= 3, and compute 𝑧 = 5, 𝑦 = 25.\n• Backward pass: Traverse the graph in reverse, applying the chain rule at each node.\nThis same principle scales to neural networks with millions of operations!\nCollege of Engineering, SUSTech 12 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 15,
+    "text": "Autograd in Action\nSame example in PyTorch: 𝑦 = 𝑧2, 𝑧 = 𝑥+ 2, 𝑥= 3\n1 import torch\n Python\n2\n3 # Create tensor with gradient tracking\n4 x = torch.tensor(3.0, requires_grad=True)\n5\n6 # Forward pass: PyTorch builds the computational graph automatically\n7 z = x + 2      # z = 5\n8 y = z ** 2     # y = 25\n9\n10 # Backward pass: Compute gradients\n11 y.backward()\n12\n13 # Gradient is stored in .grad attribute\n14 print(x.grad)  # dy/dx = 10.0 ✓ (same as our manual calculation!)\nCollege of Engineering, SUSTech 13 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 16,
+    "text": "Detach and No Grad\n1 # .detach() - Remove tensor from computation graph\n Python\n2 y = w * x\n3 y_detached = y.detach()  # No longer tracks gradients\n4\n5 # torch.no_grad() - Disable gradient computation (inference)\n6 with torch.no_grad():\n7     y = model(x)  # Faster, less memory\n8\n9 # Common use: updating weights manually\n10 w.data -= learning_rate * w.grad  # Don't track this update!\n11 w.grad.zero_()  # Reset gradients for next iteration\nCollege of Engineering, SUSTech 14 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 17,
+    "text": "Build a Neural Network with PyTorch"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 18,
+    "text": "Neural Network Basics\nUsing nn.Module\n1 import torch\n Python\n2 import torch.nn as nn\n3\n4 class SimpleNet(nn.Module):\n5     def __init__(self, input_size, hidden_size, output_size):\n6         super().__init__()\n7         self.layer1 = nn.Linear(input_size, hidden_size)\n8         self.relu = nn.ReLU()\n9         self.layer2 = nn.Linear(hidden_size, output_size)\n10\n11     def forward(self, x):\n12         x = self.layer1(x)\n13         x = self.relu(x)\n14         x = self.layer2(x)\n15         return x\n16 # Create model\n17 model = SimpleNet(784, 128, 10)\nCollege of Engineering, SUSTech 16 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 19,
+    "text": "Using nn.Sequential (Simpler)\n1 # For simple feed-forward networks (e.g., MNIST digit classification)\n Python\n2 model = nn.Sequential(\n3     nn.Flatten(),\n4     nn.Linear(784, 128),\n5     nn.ReLU(),\n6     nn.Linear(128, 64),\n7     nn.ReLU(),\n8     nn.Linear(64, 10)\n9 )\n10\n11 # Forward pass\n12 import torch\n13 x = torch.randn(32, 1, 28, 28)  # Batch of 32 images, 1 channel, 28x28\n14 output = model(x)\n15 print(output.shape)             # torch.Size([32, 10])\nCollege of Engineering, SUSTech 17 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 20,
+    "text": "Gradient Descent (GD) vs. SGD\nOptimization algorithms determine how to update the model weights using their \ncomputed gradients to minimize the loss.\n• Gradient Descent (GD): Calculates the gradient using the entire training dataset.\n‣ Pros: Provides a stable and accurate gradient direction.\n‣ Cons: Extremely slow; computes over the full dataset just to make a single update.\n• Stochastic Gradient Descent (SGD):\n‣ Originally refers to updating weights using just a single sample  at a time \n(𝜂∇𝐿(𝑥𝑖, 𝑦𝑖)).\n‣ Pros: Enables very fast updates.\n‣ Cons: High variance; the gradient direction is noisy and fluctuates significantly.\nCollege of Engineering, SUSTech 18 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 21,
+    "text": "SGD vs. GD: Tradeoff Visualization\nTradeoff of optimizer in a very simple example:\n• SGD: Fast but not so accurate on each step\n• GD: Slow but accurate on each step\nCollege of Engineering, SUSTech 19 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 22,
+    "text": "Mini-Batch SGD & PyTorch Optimizer\nIn modern Deep Learning, “SGD” almost always refers to Mini-Batch SGD.\n• Divides the dataset into small batches (e.g., 32, 64, or 128 samples).\n• Combines the speed/memory efficiency of SGD with the stability of full GD.\n• In PyTorch, a DataLoader  yields these mini-batches automatically!\nA simplest train loop with PyTorch\n Python\n1 optimizer = torch.optim.SGD(model.parameters(), lr=0.01)\n2 # Training loop with Mini-Batch SGD\n3 for images, labels in train_loader: # train_loader yields batches of 32\n4     outputs = model(images)\n5     loss = criterion(outputs, labels) # Loss over the mini-batch\n6     optimizer.zero_grad()  # 1. Clear previous gradients\n7     loss.backward()        # 2. Compute gradients for this batch\n8     optimizer.step()       # 3. Update weights: w = w - lr * grad\nCollege of Engineering, SUSTech 20 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 23,
+    "text": "Lab Tasks"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 24,
+    "text": "MNIST Dataset\n• MNIST Dataset: A classic dataset of handwritten digits (0-9).\n‣ 60,000 training images, 10,000 testing images.\n‣ Each image is a 28 × 28 grayscale pixel matrix.\n‣ Task: Train a Neural Network to classify the image into one of the 10 digits (0-9).\nCollege of Engineering, SUSTech 22 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 25,
+    "text": "MLP Architecture for MNIST\n• Multi-Layer Perceptron (MLP):\n‣ Input Layer: Flattens the 28 × 28 image into a 1D tensor of length 784.\n‣ Hidden Layers: Fully connected linear layers followed by activation functions.\n‣ Output Layer: Final linear layer outputting 10 values (logits), representing the \nscores for each digit class.\nCollege of Engineering, SUSTech 23 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 26,
+    "text": "Lab 2 Exercises\nThe sections you need to implement are marked with ### TODO in the code.\nTask 1: Manual Gradient Descent (lab2_manual_gd.py ) [40 points]\n• Target: 𝑦𝑝 = 𝑤 ∗ 𝑥+ 𝑏; Loss: MSE = 1\n𝑁 ∑(𝑦𝑝 − 𝑦𝑡)\n2\n• Update logic: 𝑤 = 𝑤 − 𝜂 ⋅ ∇𝑤, 𝑏 = 𝑏 − 𝜂 ⋅ ∇𝑏\n• Manual steps: .backward() , .grad , .zero_() , and weight update in \ntorch.no_grad() .\nTask 2: Build a 3-Layer MLP for MNIST (lab2_mnist_mlp.py ) [60 points]\n• Build a feed-forward model using nn.Sequential .\n• Implement a complete training loop with a PyTorch optimizer.\nCollege of Engineering, SUSTech 24 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 27,
+    "text": "Optional Task: Swish Activation\nTask 3 (Optional): Custom Autograd Function (lab2_opt1_custom_autograd.py ) \n[Bonus]\n• Manually implement the Swish Activation function and its derivative.\nSwish: 𝑓(𝑥) = 𝑥⋅ sigmoid(𝑥) = 𝑥\n1+𝑒−𝑥\nHints: Derivative of sigmoid:\nsigmoid′(𝑥) = sigmoid(𝑥)(1 − sigmoid(𝑥))\nThinking: Why might we need to implement the backward pass manually if PyTorch \ncan do it automatically with autograd?\nCollege of Engineering, SUSTech 25 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 28,
+    "text": "Optional Task: Polynomial Regression\nTask 4 (Optional): Polynomial Regression & Optimizers \n(lab2_opt2_poly_regression.py ) [Bonus]\n• Construct a non-linear prediction function (𝑦 = 𝑎 + 𝑏𝑥+ 𝑐𝑥2 + 𝑑𝑥3) using \nrequires_grad=True .\n• Implement training loops for full GD, Mini-Batch SGD, and Stochastic GD.\n• Adjust learning rates to achieve stable training.\nCollege of Engineering, SUSTech 26 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 29,
+    "text": "Glossary\nQuick reference for common Deep Learning terminology:\n• Batch Size: The number of training samples processed in one forward/backward \npass (refer to the Mini-Batch SGD & PyTorch Optimizer slide).\n• Iteration (Step): A single update of the model’s parameters (1 iteration = processing \n1 batch).\n• Epoch: One complete pass through the entire training dataset.\n‣ If you have 60,000 images and a batch size of 60, it takes 1,000 Iterations to \ncomplete 1 Epoch.\n• Learning Rate (𝜂, LR): A tiny scalar (e.g., 0.01) that determines how large the steps \nare when updating the weights.\nCollege of Engineering, SUSTech 27 / 28"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 30,
+    "text": "Other References\nSome useful resources:\n• Calculus Basics (Gradient, Derivative, Chain Rule): link\n• Backpropagation and Autograd: link\n• Gradient Descent: link"
+  },
+  {
+    "pdf_name": "lab2-pytorch.pdf",
+    "page_no": 31,
+    "text": "Thanks for Listening!"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 1,
+    "text": "LAB 0: Remote Server & GPU Setup\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 2,
+    "text": "Outline\nSSH Connection . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nLinux Workspace . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 6\nDev Environment . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 9\nGPU Monitoring . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 12\n. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 15\nLab Tasks . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 16\nCollege of Engineering, SUSTech 0 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 3,
+    "text": "SSH Connection"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 4,
+    "text": "Basics of SSH\nSSH (Secure Shell) is the standard for connecting to remote Linux machines.\n1 ssh <username>@<server-address> Shell\n2 # Example: ssh student@10.20.10.1\nKey Concepts:\n• Host: The IP address or domain name.\n• User: Your account on the remote machine.\n• Port: Usually 22 (default).\n• Authentication: Password (default) or SSH Key (recommended).\nCollege of Engineering, SUSTech 2 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 5,
+    "text": "SSH Key Authentication (Passwordless Login)\nStop typing passwords every time!\n1. Generate Keys (on your local machine):\n1 ssh-keygen -t ed25519 Shell\n2. Copy to Server:\n1 ssh-copy-id <username>@<server-address> Shell\nNow you can log in without a password securely.\nOn Windows, check this out: https://www.purdue.edu/science/scienceit/ssh-keys-\nwindows.html (The OpenSSH client is installed by default on Windows 10/11, but you \nmay still need to enable it manually following the instruction.)\nCollege of Engineering, SUSTech 3 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 6,
+    "text": "SSH Config for Productivity\nManage multiple servers easily by editing ~/.ssh/config  on your local machine:\n1 Host coe201-gpu-lab Text\n2     HostName 10.20.10.1\n3     User student\n4     Port 22\n5     IdentityFile ~/.ssh/id_ed25519\nUsage: Just type ssh coe201-gpu-lab !\nPro-tip: VS Code’s Remote-SSH extension uses this config to give you a full IDE \nexperience on the server.\nCollege of Engineering, SUSTech 4 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 7,
+    "text": "Copying Files: scp & rsync\nHow to move your local code or data to the remote server.\nUsing scp  (Simple Copy):\n1 # Copy local file to server Shell\n2 scp ./dataset.zip coe201-gpu-lab:~/workspace/\nUsing rsync  (Recommended): Only syncs changed files.\n1 # Sync local folder to remote (note the trailing slashes) Shell\n2 rsync -avzP ./my-project/ coe201-gpu-lab:~/workspace/my-project/\n• -a : Archive mode.\n• -v : Verbose (shows details).\n• -z : Compress data during transfer.\n• -P : Show progress and allow resuming.\nPro-tip: VS Code’s file explorer makes this drag-and-drop.\nCollege of Engineering, SUSTech 5 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 8,
+    "text": "Linux Workspace"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 9,
+    "text": "Essential Commands\nYou are in a shell (likely bash  or zsh ).\nCategory Commands\nNavigation pwd , ls , cd <dir>\nFiles mkdir , touch , cp , mv , rm\nContent cat , head , tail , grep\nPermissions chmod , chown\nEditors vim , nano , code  (VS Code Remote)\nTips: Install tldr  from https://github.com/tldr-pages/tldr and use like this:\n• tldr ls , tldr vim , tldr rsync , etc.\n• Give you a short and very useful description of commands.\nCollege of Engineering, SUSTech 7 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 10,
+    "text": "Persistence with tmux\nIf you close your laptop or the Wi-Fi drops, your SSH connection dies and so does \nyour script.\nSolution: Terminal Multiplexers ( tmux )\n• Keeps sessions alive even if you disconnect.\n• Allows split panes (left for code, right for monitoring).\nBasic Workflow:\n1. tmux new -s training  - Create a session.\n2. Ctrl + b , then d  - Detach (the session keeps running).\n3. tmux attach -t training  - Re-attach anytime.\nCollege of Engineering, SUSTech 8 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 11,
+    "text": "Dev Environment"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 12,
+    "text": "uv on Linux\nModern Python management works great on servers.\nInstallation:\n1 curl -LsSf https://astral.sh/uv/install.sh | sh Shell\nProject Setup:\n1. Clone your repo, with pyproject.toml .\n2. uv sync  - Installs everything in a local .venv .\n3. uv run python script.py  - Runs your code in the isolated environment.\nCollege of Engineering, SUSTech 10 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 13,
+    "text": "Alternative: Conda Environment\nConda is a powerful tool for managing both Python environments and non-Python \ndependencies (like CUDA/CUDNN).\nBasic Commands:\n• Create: conda create -n coe201 python=3.10\n• Activate: conda activate coe201\n• List: conda env list\n• Deactivate: conda deactivate\n• Add packages: conda install numpy pytorch torchvision\n• Remove: conda env remove -n coe201\nNote: If conda  is not found, you may need to install Miniconda or run conda init .\nCollege of Engineering, SUSTech 11 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 14,
+    "text": "GPU Monitoring"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 15,
+    "text": "nvidia-smi\nThe standard tool for NVIDIA GPUs.\n1 nvidia-smi Shell\nWhat to watch:\n• GPU-Util: How busy the compute cores \nare (0% to 100%).\n• Memory-Usage: How much VRAM is \nused (Critical for LLMs!).\nUseful when you share a GPU server with \nothers. Check before running your code.\nCollege of Engineering, SUSTech 13 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 16,
+    "text": "Live Monitoring\nAuto-refresh nvidia-smi:\n1 watch -n 1 nvidia-smi Shell\nnvtop (for a better UI, if installed):\n1 nvtop Shell\nMemory Leak Warning: If your script crashes with “Out of Memory” (OOM), check \nif old processes are still hanging. Use kill -9 <PID>  to clear them if necessary.\nCollege of Engineering, SUSTech 14 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 18,
+    "text": "Lab Tasks"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 19,
+    "text": "Lab 0 Exercises (Counted into Lab 8 Score)\nTask 1: Server Connectivity [10 points]\n• Log in to your assigned GPU server using SSH.\n• Configure SSH config (~/.ssh/config ) for a simple login alias.\nTask 2: Environment Checkup ( gpu_check.py ) [10 points]\n• Navigate to labs/lab0 .\n• Install dependencies and run gpu_check.py .\nTask 3: tmux Persistence [10 points]\n• Run the check script inside a tmux  session.\n• Practice detaching and re-attaching to maintain the process.\nCollege of Engineering, SUSTech 17 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 20,
+    "text": "Post-Class Reading\nThe Missing Semester of Your CS Education: The Shell https://missing-semester-\ncn.github.io/2026/course-shell/\n• If you are not familiar with the shell, this is a must-read.\n“The Missing Semester” is a practical tools course from MIT — highly recommended reading.\nCollege of Engineering, SUSTech 18 / 18"
+  },
+  {
+    "pdf_name": "lab0-setup.pdf",
+    "page_no": 21,
+    "text": "Happy Coding on GPUs!"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 1,
+    "text": "LAB 1: Python Review\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 2,
+    "text": "Outline\nLab Courses Intro . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nPython Review . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 4\nLab Tasks . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 33\nCollege of Engineering, SUSTech 0 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 3,
+    "text": "Lab Courses Intro"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 4,
+    "text": "About COE 201\n• COE201 topic: Large Model from scratch\n• About me: Peng Weiyuan (彭维源), RA @ HQ Lab\n• Office hour: Thur, 14:30 - 15:30 (except for public holidays)\n‣ Find me @ 3rd Research Building (三科), Room 610\n• No separate QQ group for the lab course (use the main course group)\nCollege of Engineering, SUSTech 2 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 5,
+    "text": "Lab Courses LLM Usage Policy\nSince COE201 is a second-year course, we won’t make the labs overly difficult, so take \nit easy.\nLLM usage is allowed, but follow this order when you get stuck:\n1. Try it yourself first - spend some time debugging and thinking\n2. Ask the TA or classmates - discuss the problem, we’re here to help!\n3. Then use LLM - if you still need assistance\nThis helps you actually learn rather than just getting answers.\nCollege of Engineering, SUSTech 3 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 6,
+    "text": "Python Review"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 7,
+    "text": "Why Python\n• Widely used, general purpose\n• Easy to learn, read, and write\n• Used by major deep learning and LLM frameworks (PyTorch, Transformers)\n• Active open-source, many libraries!\nTIOBE Index for January 2026\nCollege of Engineering, SUSTech 5 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 8,
+    "text": "Why Environment Management?\nProblem\n• Different versions of Python, e.g. 3.11, 3.9 …\n• Countless Python packages and their dependencies\n• Different projects require different packages\nEven worse, different versions of the same package!\nSolution\n• Keep multiple Python environments that are isolated from each other\n• Each environment\n1. Can use different Python version\n2. Keeps its own set of packages (can specify package versions)\nCollege of Engineering, SUSTech 6 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 9,
+    "text": "Managing Environments with uv\nWe don’t want to spend excessive time on environment setup, but this is an impor-\ntant skill for LLM development.\nuv  is a modern solution for Python environment management. Install from https://\ndocs.astral.sh/uv/getting-started/installation.\nBasic Workflow:\n• Install Python: uv python install python3.12\n• Initialize new pyproject.toml : uv init\n• Add packages: uv add 'numpy>2.0'\n• Use existing pyproject.toml : uv sync\nCollege of Engineering, SUSTech 7 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 10,
+    "text": "IDEs / text editors for Python\n• PyCharm\n• Visual Studio Code\n• Vim (for Linux or Mac) …\nWrite a Python program in your IDE or text editor of choice.\nRun a Python program in terminal:\n1 # Activate virtual env (venv) and run program with command Shell\n2 source .venv/bin/activate  # if using bash-compatible shell\n3 python <filename.py>\n4 deactivate  # deactivate current venv\n5 # or use `uv run` directly (do not need venv activated):\n6 uv run <filename.py>\nCollege of Engineering, SUSTech 8 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 11,
+    "text": "Basic Data Types: Numbers\nIntegers and floats work as you would expect from other languages:\n1 # Integer operations\n Python\n2 x = 3\n3 print(x)                      # OUTPUT: 3\n4 print(x + 1, x - 1)           # OUTPUT: 4 (addition) 2 (subtraction)\n5 print(x * 2, x ** 2)          # OUTPUT: 6 (multiplication)  9 (exponentiation)\n6 # Augmented assignment\n7 x += 1               # x becomes 4\n8 print(x)             # OUTPUT: 4\n9 x *= 2               # x becomes 8\n10 print(x)             # OUTPUT: 8\n11 # Float operations\n12 y = 2.5\n13 print(y, y + 1, y * 2, y ** 2)  # OUTPUT: 2.5 3.5 5.0 6.25\nCollege of Engineering, SUSTech 9 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 12,
+    "text": "Basic Data Types: Strings\n1 # Basic operations\n Python\n2 s1, s2 = \"hello\", \"world\"\n3 print(s1 + \" \" + s2)          # OUTPUT: hello world (concatenation)\n4 print(s1 * 3)                 # OUTPUT: hellohellohello (repetition)\n5\n6 # Indexing and slicing\n7 s = \"hello world\"\n8 print(s[0])                   # OUTPUT: h (first character)\n9 print(s[-1])                  # OUTPUT: d (last character)\n10 print(s[0:5])                 # OUTPUT: hello (slicing)\n11 print(s[::-1])                # OUTPUT: dlrow olleh (reverse)\n12\n13 # Common methods\n14 text = \"  Hello, World!  \"\n15 print(text.strip())           # OUTPUT: Hello, World! (remove whitespace)\n16 print(text.replace(\"World\", \"Python\"))  # OUTPUT:   Hello, Python!  (replace)\n17 print(text.split(\",\"))        # OUTPUT: ['  Hello', ' World!  '] (split into list)\n18\nCollege of Engineering, SUSTech 10 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 13,
+    "text": "Basic Data Types: Strings\n19 # Strings are immutable - this would cause TypeError\n20 # text[0] = \"H\"               # TypeError: 'str' object does not support item assignment\n21\n22 # F-strings (formatted string literals)\n23 name, age = \"Alice\", 30\n24 print(f\"Name: {name}, Age: {age}\")       # OUTPUT: Name: Alice, Age: 30\n25 print(f\"Next year: {age + 1}\")           # OUTPUT: Next year: 31\n26 pi = 3.1415926\n27 print(f\"PI to 3 decimals: {pi:.3f}\")     # OUTPUT: PI to 3 decimals: 3.142\nCollege of Engineering, SUSTech 11 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 14,
+    "text": "Data Container: Lists\nlist  is appendable and can contain elements of different types:\n1 # Creating and accessing lists\n Python\n2 xs = [3, 1, 2]           # Create a list\n3 print(xs)                # OUTPUT: [3, 1, 2]\n4 print(xs[2])             # OUTPUT: 2 (access by index)\n5 print(xs[-1])            # OUTPUT: 2 (negative index from end)\n6\n7 # Lists are mutable\n8 xs[2] = 'foo'            # Modify element\n9 print(xs)                # OUTPUT: [3, 1, 'foo']\n10\n11 # List methods\n12 xs.append('bar')         # Add element to end\n13 print(xs)                # OUTPUT: [3, 1, 'foo', 'bar']\n14 # Loop over a list\n15 xs = [3, 1, 'foo', 'bar']\n16 for x in xs:\nCollege of Engineering, SUSTech 12 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 15,
+    "text": "Data Container: Lists\n17     print(x)             # OUTPUT: 3 (then 1, 'foo', 'bar' on separate lines)\n18\n19 # Slicing: list elements can be accessed in convenient ways\n20 # Basic format: some_list[start_index:end_index]\n21 numbers = [0, 1, 2, 3, 4, 5, 6]\n22 numbers[0:3] == numbers[:3] == [0, 1, 2]\n23 numbers[5:] == numbers[5:7] == [5, 6]\n24 numbers[:] == numbers == [0, 1, 2, 3, 4, 5, 6]\n25 numbers[-1] == 6 # Negative index wraps around\n26 numbers[-3:] == [4, 5, 6]\n27 numbers[3:-2] == [3, 4] # Can mix and match\nCollege of Engineering, SUSTech 13 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 16,
+    "text": "Data Container: Tuples\ntuple  is immutable and can contain elements of different types:\n1 # Creating tuples\n Python\n2 t = (1, 2, 3)           # Parentheses recommended\n3 single = (1,)           # Single-element tuple (note comma)\n4 empty = ()              # Empty tuple\n5\n6 # Indexing and slicing\n7 print(t[0])             # OUTPUT: 1\n8 print(t[1:3])           # OUTPUT: (2, 3) (slicing)\n9 print(len(t))           # OUTPUT: 3\n10\n11 # Tuples are immutable\n12 # t[0] = 10             # TypeError: 'tuple' object does not support item assignment\n13\n14 # Tuple unpacking\n15 x, y, z = t             # Unpack tuple into variables\n16 print(x, y, z)          # OUTPUT: 1 2 3\nCollege of Engineering, SUSTech 14 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 17,
+    "text": "Data Container: Tuples\n17\n18 # Swapping variables using tuple unpacking\n19 a, b = 10, 20\n20 a, b = b, a             # Swap values\n21 print(f\"a={a}, b={b}\")  # OUTPUT: a=20, b=10\nCollege of Engineering, SUSTech 15 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 18,
+    "text": "Data Container: Dictionaries\nA dictionary stores (key, value) pairs:\n1 # Creating and accessing dictionaries\n Python\n2 d = {'cat': 'cute', 'dog': 'furry'}  # Create dictionary\n3 print(d['cat'])                      # OUTPUT: cute (access by key)\n4 print('cat' in d)                    # OUTPUT: True (check key existence)\n5\n6 # Adding and modifying entries\n7 d['fish'] = 'wet'                    # Add new key-value pair\n8 print(d['fish'])                     # OUTPUT: wet\n9\n10 # Safe access with get() method\n11 # print(d['monkey'])                 # KeyError: 'monkey' not a key of d\n12 print(d.get('monkey', 'N/A'))        # OUTPUT: N/A (default when key missing)\n13 print(d.get('fish', 'N/A'))          # OUTPUT: wet (key exists)\n14\n15 # Removing entries\n16 del d['fish']                        # Delete key-value pair\nCollege of Engineering, SUSTech 16 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 19,
+    "text": "Data Container: Dictionaries\n17 print(d.get('fish', 'N/A'))          # OUTPUT: N/A (key no longer exists)\n18\n19 # Dict keys must be hashable (immutable types like str, int, tuple)\n20 # d[[1, 2]] = \"list\"    # TypeError: unhashable type: 'list'\n21 d[(1, 2)] = \"tuple works!\"  # Tuples are hashable\nCollege of Engineering, SUSTech 17 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 20,
+    "text": "Functions\nFunctions are defined using the def  keyword. For example:\n1 # Simple function with default argument\n Python\n2 def greet(name, greeting=\"Hello\"):\n3     return f\"{greeting}, {name}!\"\n4\n5 print(greet(\"Alice\"))           # OUTPUT: Hello, Alice!\n6 print(greet(\"Bob\", \"Hi\"))       # OUTPUT: Hi, Bob!\n7\n8 # Recursive function (calls itself)\n9 def factorial(n):\n10     if n == 0:\n11         return 1\n12     return n * factorial(n - 1)\n13 print(factorial(5))    # OUTPUT: 120 (5! = 5*4*3*2*1)\nCollege of Engineering, SUSTech 18 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 21,
+    "text": "Classes\nBasic class definition:\n1 # Simple class with constructor and method\n Python\n2 class Person:\n3     def __init__(self, name, age):\n4         self.name = name   # Instance variable\n5         self.age = age     # Instance variable\n6\n7     def greet(self):\n8         return f\"Hello, my name is {self.name}\"\n9\n10 # Create instance and call method\n11 p = Person(name=\"Alice\", age=30)\n12 print(p.greet())          # OUTPUT: Hello, my name is Alice\nCollege of Engineering, SUSTech 19 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 22,
+    "text": "File I/O\nBasic file operations in Python. Common open modes:\n• \"r\"  - Read (default), file must exist\n• \"w\"  - Write, creates new file or overwrites existing\n• \"a\"  - Append, adds to end of file\n• \"r+\"  - Read and write\n1 # Writing to a file\n Python\n2 with open(\"example.txt\", \"w\") as f:\n3     f.write(\"Hello, World!\\n\")\n4\n5 # Reading from a file\n6 with open(\"example.txt\", \"r\") as f:\n7     content = f.read()\n8     print(content)              # OUTPUT: Hello, World!\n9\n10 # Reading line by line\nCollege of Engineering, SUSTech 20 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 23,
+    "text": "File I/O\n11 with open(\"example.txt\", \"r\") as f:\n12     for line in f:\n13         print(f\"Line: {line.strip()}\")  # OUTPUT: Line: Hello, World! etc.\n14\n15 # Appending to a file\n16 with open(\"example.txt\", \"a\") as f:\n17     f.write(\"Appended line.\\n\")\nCollege of Engineering, SUSTech 21 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 24,
+    "text": "Import Package Modules\nUse keyword import  to make use of package modules in your script:\n1 # Import ‘os’ and ‘time’ standard library modules\n Python\n2 import os, time\n3\n4 # Import under an alias\n5 import numpy as np\n6 np.dot(x, y) # Access components with pkg.fn\n7 # Import specific submodules/functions\n8 from numpy import linalg as la, dot as matrix_multiply\n9 # Be careful: importing many names directly can cause conflicts\nCollege of Engineering, SUSTech 22 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 25,
+    "text": "List Comprehensions\nSimilar to map()  from functional programming languages (readability + succinct)\nFormat: [func(x) for x in some_list]\n1 squares = []\n Python\n2 for i in range(10):\n3     squares.append(i**2)\n4\n5 # which is equivalent to\n6 squares = [i**2 for i in range(10)]\nCan use with if :\n1 odds = [i**2 for i in range(10) if i%2 == 1]\n Python\nCollege of Engineering, SUSTech 23 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 26,
+    "text": "Using pathlib.Path\nModern way to handle file paths (cross-platform, more readable than os.path ):\n1 from pathlib import Path\n Python\n2\n3 # Create path objects\n4 data_dir = Path(\"data\")\n5 file_path = data_dir / \"output\" / \"result.txt\"  # Use / to join paths\n6\n7 # Common operations\n8 file_path.exists()      # Check if path exists\n9 file_path.is_file()     # Check if it's a file\n10 file_path.parent        # Get parent directory: data/output\n11 file_path.name          # Get filename: result.txt\n12 file_path.stem          # Get name without extension: result\n13 file_path.suffix        # Get extension: .txt\n14\n15 # Read/write files directly\n16 file_path.write_text(\"Hello!\")\nCollege of Engineering, SUSTech 24 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 27,
+    "text": "Using pathlib.Path\n17 content = file_path.read_text()\n18\n19 # List files in directory\n20 for f in Path(\".\").glob(\"*.py\"):\n21     print(f)            # All .py files in current dir\nCollege of Engineering, SUSTech 25 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 28,
+    "text": "Debugging Tools: print & pdb\nDebugging is a critical skill! Here are three approaches:\n1. Print Debugging (Simple but effective)\n1 print(f\"DEBUG: x = {x}, type = {type(x)}\")  # Check variable values\n Python\n2 print(f\"DEBUG: reached line 42\")             # Check code flow\n2. pdb (Command-line debugger)\n1 import pdb; pdb.set_trace()  # Insert where you want to pause\n Python\n2 # Common commands: n (next), s (step into), c (continue), p var (print)\nDocs: https://docs.python.org/3.12/library/pdb.html\nCollege of Engineering, SUSTech 26 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 29,
+    "text": "Debugging Tools: IDE Debugger\nSet breakpoints, step through code, inspect variables. PyCharm example:\nCollege of Engineering, SUSTech 27 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 30,
+    "text": "Other Great References\n1. Official Python 3 documentation: https://docs.python.org/3/\n• If you encounter any language/standard library problems\n2. Python Official Tutorial: https://docs.python.org/3/tutorial/\n3. uv “cheat sheet”: https://docs.astral.sh/uv/getting-started/features/\n4. Python/Numpy tutorial: https://cs231n.github.io/python-numpy-tutorial/\nSeveral Python and library-specific (ex. NumPy) “Cheat Sheet” guides online as well!\nCollege of Engineering, SUSTech 28 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 31,
+    "text": "Why Vectorization?\nDeep learning models involve massive amounts of data and calculations, so high \nperformance is essential!\nInstead of using slow Python for  loops, we use NumPy to perform operations on entire \narrays at once.\nCollege of Engineering, SUSTech 29 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 32,
+    "text": "Basic NumPy Operations\n1 import numpy as np\n Python\n2\n3 # Create an array from a Python list\n4 a = np.array([1, 2, 3])\n5 print(a)           # OUTPUT: [1 2 3]\n6\n7 # Create a 2x2 matrix filled with zeros\n8 z = np.zeros((2, 2))\n9 print(z)           # OUTPUT: [[0. 0.] [0. 0.]]\n10\n11 # Mathematic operations are applied element-wise automatically\n12 b = np.array([4, 5, 6])\n13 print(a + b)       # OUTPUT: [5 7 9] (Addition)\n14 print(a * 2)       # OUTPUT: [2 4 6] (Scalar multiplication)\n15\n16 # Dot product (Matrix multiplication)\n17 print(np.dot(a, b))# OUTPUT: 32 (1*4 + 2*5 + 3*6)\n18\nCollege of Engineering, SUSTech 30 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 33,
+    "text": "Basic NumPy Operations\n19 # Common aggregation functions\n20 c = np.array([-1.5, 2.0, 3.5])\n21 print(np.sum(c))   # OUTPUT: 4.0 (Sum of all elements)\n22 print(np.max(c))   # OUTPUT: 3.5 (Find the maximum value)\n23 print(np.abs(c))   # OUTPUT: [1.5 2.  3.5] (Absolute value)\nCollege of Engineering, SUSTech 31 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 34,
+    "text": "Broadcasting\nNumPy automatically aligns dimensions when performing operations on arrays of \ndifferent shapes.\n1 import numpy as np\n Python\n2 A = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]]) # Shape: (3, 3)\n3 b = np.array([1, 1, 1])                         # Shape: (3,)\n4\n5 # Broadcasting expands vector 'b' to match matrix 'A'\n6 # Internally, 'b' is virtually duplicated to match A's shape:\n7 # [[1,1,1],\n8 #  [1,1,1],\n9 #  [1,1,1]]\n10 C = A + b\nCollege of Engineering, SUSTech 32 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 35,
+    "text": "Lab Tasks"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 36,
+    "text": "Lab 1 Exercises\nComplete the following tasks: Task 0: Environment Check ( lab1_env_check.py ) \n[0 points]\n• Install uv and sync environment.\n• Run the check script to verify setup.\nTask 1: Matrix Multiplication Benchmark ( lab1_benchmark.py ) [50 points]\n• Experience the speedup of vectorization compared to nested loops.\n• Measure performance difference between Python loops and NumPy operations.\nTask 2: Vectorized Softmax (lab1_math.py ) [50 points]\n• Implement Softmax using NumPy broadcasting without any loops.\n• Formula:\nCollege of Engineering, SUSTech 34 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 37,
+    "text": "Lab 1 Exercises\n𝑆(𝑥𝑖) = 𝑒{𝑥𝑖}\n∑(𝑒{𝑥𝑗})\nCollege of Engineering, SUSTech 35 / 35"
+  },
+  {
+    "pdf_name": "lab1-python.pdf",
+    "page_no": 38,
+    "text": "Thanks for Listening!"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 1,
+    "text": "LAB 10: Model Quantization\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 2,
+    "text": "Outline\nIntroduction to Quantization . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nThe LLM Quantization . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 9\nPost-Training Quantization (PTQ) . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 11\nQuantization for Fine-Tuning (PEFT) . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 17\nThe Quantization Ecosystem . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 24\nLab 10 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 26\nCollege of Engineering, SUSTech 0 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 3,
+    "text": "Introduction to Quantization\nFitting massive models onto consumer GPUs."
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 4,
+    "text": "How Computers Store Numbers (FP16)\n1. Bits and Binary\nComputers store numbers in bits (0 or 1).\n𝑁 bits can represent 2𝑁 unique values.\n(e.g., 2 bits → 00, 01, 10, 11)  \n2. FP16 (Half-Precision, E5M10)\nThe default format for LLMs. IEEE 754 standard:\nValue = (−1)𝑆 × 1.𝑀 × 2𝐸− bias\nDivides the 16 bits (2 bytes) into three parts (E5M10):\n• Sign (𝑆, 1 bit): + or -.\n• Exponent (𝐸, 5 bits): Determines the Range.\n• Mantissa (𝑀, 10 bits): Determines the Precision.\nCollege of Engineering, SUSTech 2 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 5,
+    "text": "The Need for Quantization\nLLMs face a severe Memory Capacity  issue: a 671B model in FP16 needs \n671 billion param × 2 bytes/param = 1.34TB just for weights!\nQuantization: Mapping FP32/FP16 to lower-precision formats like INT8/INT4.\nData Compression:\n• FP16: 16 bits (standard).\n• INT8: 8 bits (2× smaller).\n• INT4: 4 bits (4× smaller).\nThe Payoff (30B model):\nFP16: 60 GB → INT8: 30 GB → INT4: 15 GB\nA consumer GPU (24GB) can now comfortably fit 30B!\nBeyond Capacity: Hardware Efficiency\n• Compute: Modern GPUs have specialized circuits that execute lower-precision math much faster (e.g. \nNvidia A100: FP32 = 19.5 TFLOPS, INT8 = 624 TFLOPS).\n• Memory: Moving data (VRAM → SRAM) is 4× faster, breaking the Memory Wall (Recap Lab 8).\nCollege of Engineering, SUSTech 3 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 6,
+    "text": "FP32 to INT8: Direct Casting vs Quantization\nNaive Direct Casting\nConvert like i = int(3.14159)  in Python.\nMost weights collapse to 0  → Information lost!\nThink: Why FP32 → BF16 direct casting is not an issue?\nQuantization\nMap the full floating-point range to integer \nbounds (e.g. [−128, 127]). → To preserve the \ninformation as much as possible.\nCollege of Engineering, SUSTech Reference: A Visual Guide to Quantization, Martijn Grootendorst 4 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 7,
+    "text": "Two Types of Quantization Error\nWhen we map FP32 → INT8, every value suffers one of two errors:\nRange Loss (Clipping)\nValues outside [𝑥min, 𝑥max] are clipped.  \nPrecision Loss (Rounding)\nValues inside range are rounded, e.g. \n3.141592, 3.141593 → Same INT8 value.\nClipping vs. Rounding Error\nLLM Tolerance to Errors are different:\n• Rounding: Neural networks are highly robust to small, uniform noise (like rounding).\n• Clipping: LLMs are sensitive to clipping outliers, which can destroy the model capability.\nCollege of Engineering, SUSTech 5 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 8,
+    "text": "Affine Quantization (Linear Mapping)\nMap floating-point range [𝑥min, 𝑥max] to inte-\nger range [𝑞min, 𝑞max].\n𝑞 = clip( round( 𝑥\n𝑆) + 𝑍, 𝑞min, 𝑞max)\n• 𝑥: Original float. 𝑞: Quantized int.\n• 𝑆: Scale factor (step size).\n• 𝑍: Zero-point (maps float 0 to an integer).\nDequantization:\n𝑥approx = 𝑆 × (𝑞 − 𝑍)\nQuantization Error = 𝑥− 𝑥approx.\n Continuous to Discrete Mapping\nCollege of Engineering, SUSTech 6 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 9,
+    "text": "Symmetric vs Asymmetric Quantization\nSymmetric (Center = 0)\n• Range: [− max(|𝑥|), max(|𝑥|)].\n• Zero-point 𝑍 = 0 (forced).\n• 𝑆 = max(|𝑥|)\n𝑞max\n• Faster: no zero-point math.\nAsymmetric (Center ≠ 0)\n• Range: [𝑥min, 𝑥max].\n• 𝑆 = 𝑥max−𝑥min\n𝑞max−𝑞min\n, 𝑍 = 𝑞min − round(𝑥min\n𝑆 )\n• Better use of bits to reduce rounding error.\n• Better for skewed distributions (e.g., ReLU).\nSymmetric wastes range on skewed data; Asymmetric fits tightly, needs extra zero-point calculation.\nCollege of Engineering, SUSTech 7 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 10,
+    "text": "Quantization Granularity\nA single scale 𝑆 for an entire matrix? Extreme values ruin the scale for all values.\nPer-Tensor\nOne 𝑆, 𝑍 for entire matrix. Effi -\ncient but poor accuracy.\nPer-Channel\nOne 𝑆, 𝑍 per output channel. \nStandard for weight quantization.\nGroup-wise\nOne 𝑆, 𝑍 per block of 𝑁 elements. \nE.g., 𝑁 = 64, 128.\nFiner granularity = better accuracy, more metadata overhead.\nCollege of Engineering, SUSTech 8 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 11,
+    "text": "The LLM Quantization\nHow to maintain the LLM accuracy under low precision."
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 12,
+    "text": "Two Paths of Quantization\nDepending on the application scenario, quantization splits into two paradigms:\nPost-Training Quantization (PTQ) \n• Goal: High-speed Inference.\n• Method: Quantize a pre-trained model of -\nfline before deployment.\n• Ecosystem: AWQ, GPTQ, GGUF.\nQuantization for Fine-Tuning \n• Goal: Low-memory Training (PEFT).\n• Method: Freeze base weights in 4-bit, train \nsmall FP16 adapters (LoRA).\n• Ecosystem: bitsandbytes, QLoRA.\nWhat about QAT (Quantization-Aware Training)?\nTraining models from scratch in low-precision (e.g. 1-bit or INT4) is an active research area (like \nBitNet), but remains extremely difficult and costly to stabilize for massive LLMs.\nCollege of Engineering, SUSTech 10 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 13,
+    "text": "Post-Training Quantization (PTQ)\nHow to protect model intelligence during compression."
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 14,
+    "text": "LLM Quantization Targets for PTQ\nLLM Basic Operation (Linear Layer):𝑌 = 𝑊𝑋\nModel Weights 𝑊  \n• Static, fixed after training.\n• Smooth bell-curve distribution (Gaussian).\n• Relatively easy to quantize (INT4, INT8).\nActivations 𝑋  (intermediate)\n• Dynamic, changes every input.\n• Extreme outliers in specific channels.\n• Extremely hard to quantize.\nCollege of Engineering, SUSTech 12 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 15,
+    "text": "The PTQ Challenge: Activation Outliers\nWhy not just quantize all the weights into low precision (e.g., 4-bit)?\nThe Outlier Phenomenon\nAt larger scales (Billion-level \nparams), LLM activations develop \nmassive systematic outliers  in \nspecific hidden dimensions.\nWith Per-Tensor quantization, one outlier \nforces 𝑆 to be huge → normal values get \ncrushed to zero → model destroyed!\nActivation magnitudes across channels, note the \noutliers in red boxes\nCollege of Engineering, SUSTech 13 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 16,
+    "text": "The Quantization Tradeoff\nQuantization is a Tradeoff between Hardware Cost (Memory/Speed) and Accuracy.\nOPT model with INT2 quantization (AWQ Paper)\nNaive Quantization (RTN)\nTreats all weights equally.\nAt extreme low-bit (e.g., 2-bit), quantization \nerror destroys the model Intelligence.\nSmart Quantization (AWQ/GPTQ)\nProtects the  1% important weights.\nResult: Massive memory savings while main -\ntaining near-baseline accuracy.\nCollege of Engineering, SUSTech 14 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 17,
+    "text": "AWQ: Activation-Aware Weight Quantization\nThe Insight\nOnly  1% of weights are “important” (pro -\nduce huge activation magnitudes).  \nW4A16 Quantization\n• A16: Keep all Activations in 16-bit to \npreserve dynamic outliers.\n• W4: Identify the 1% important Weights, \nbut quantize 100% of weights to 4-bit.\nHow to identify the 1%? (Activation-Aware)\nFor layer 𝑌 = 𝑊𝑋, if 𝑋 has outliers, 𝑊  in this layer \nmust be protected.\nSmall Quant. Error × Outliers = Big Output Error\nNot all weights are equal: 1% share 17% importance\n🤔 Why not keep the 1% important weights in FP16 (Mixed Precision W)?\nConstraint: GPUs cannot do multiply between FP16 and INT8.\nQuestion: How do we mathematically protect this 1% while forcing ALL weights into INT4 storage?\nCollege of Engineering, SUSTech 15 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 18,
+    "text": "AWQ: Protection of 1% Important Weights\nAll weights must be INT4, yet the 1% must stay accurate. Solution: The Scaling Trick.\n𝑌 = 𝑊𝑋 ⇒ 𝑌 = (𝑊 ⋅ 𝑠)⏟\nscale up\n⋅ (𝑋\n𝑠 )⏟\nscale down\nExample: INT4 step Δ = 0.5, weight value 𝑤 = 0.12\nWithout Scaling\n𝑤 = 0.12, nearest bin: 𝑄(0.12) = 0.0\nReconstructed: ̂𝑤 = 0.0\nRelative Error = |0.12 − 0| /0.12 = 100%\nWith Scaling (𝑠 = 5)\n𝑤′ = 0.6, nearest bin: 𝑄(0.6) = 0.5\nDequantize: 0.5/5 = 0.1\nRelative Error = |0.12 − 0.1| /0.12 = 16.7%\nKey: Scaling up 𝑊  → salient weights occupy more INT4 bins → lower relative error.\nSince 𝑊  are normally distributed, scaling rarely causes clipping.\nCollege of Engineering, SUSTech 16 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 19,
+    "text": "Quantization for Fine-Tuning (PEFT)\nHow to train massive models on limited hardware."
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 20,
+    "text": "Recap: LoRA\nFrom Lab 9: LoRA freezes the base model and trains tiny bypass matrices.\nFull Fine-Tuning\nUpdates every weight 𝑊 .\nHuge optimizer states (Adam: 12 × model size \n= optimizer + weight + gradients + activation).\nLoRA (Low-Rank Adaptation)\nFreeze 𝑊 , inject trainable 𝐴, 𝐵 (rank 𝑟).\n𝑊new = 𝑊 + 𝐵𝐴.\nOnly 𝑟 ⋅ (𝑑 + 𝑘) params trained.\nBut: LoRA saves optimizer memory. You still need to load the base model 𝑊  in FP16!\nA 7B model still costs 14 GB just to sit in VRAM. How do we shrink 𝑊  itself?\nCollege of Engineering, SUSTech 18 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 21,
+    "text": "QLoRA: Precision Allocation\nMixed-precision strategy: Quantized storage + High-precision updates.\nTraining Objective: 𝑌 = deq(𝑊NF4)⏟ W X W Y\nFrozen Base\n𝑋+ 𝐵𝐴⏟\nTrainable LoRA\n𝑋\nBase Model 𝑊\n• Stored: 4-bit NF4\n• Frozen: No updates\n• Saves 75% memory\nAdapters 𝐴, 𝐵\n• Stored: 16-bit\n• Trainable params\n• High-precision opt.\nComputation\n• Format: BF16\n• On-the-fly dequant\n• Prevents overflow\nRationale: LoRA parameters are tiny (<0.1%) → high-precision updates are cheap. NF4 ensures the base \nmodel remains near-lossless.\nHardware: SFT 7B on consumer GPUs (16GB), 65B on 48GB. Accessible SFT for everyone!\nCollege of Engineering, SUSTech 19 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 22,
+    "text": "NormalFloat4: Data-Aware Quantization\nWhy does QLoRA use NF4 over standard INT4? 𝑊  supposed to be Gaussian-distributed.\nStandard INT4 Waste More Precision in the Tail\n NormalFloat4 Optimize Precision in the Center\nOptimal Quantization: To minimize total rounding error, allocate more precision to the most \nfrequent values. NF4 achieves this by ensuring each bin has an equal probability (Max Entropy).\n1. Scale: Normalize input tensor to [−1, 1] by dividing by |𝑊|max.\n2. Quantize: Map each element to the closest bin in the NF4 Lookup Table.\n Result: More parameters stay high-precision with minimal rounding error.\nCollege of Engineering, SUSTech 20 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 23,
+    "text": "QLoRA in Practice: Loading the 4-bit Base Model\nThe bitsandbytes  library provides the backend for QLoRA model quantization.\n1 import torch\n Python\n2 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig\n3 from peft import prepare_model_for_kbit_training\n4\n5 # 1. Configure Quantization Parameters (The core of QLoRA)\n6 bnb_config = BitsAndBytesConfig(\n7     load_in_4bit=True,                    # Enable 4-bit quantization\n8     bnb_4bit_quant_type=\"nf4\",            # Use NF4 (NormalFloat4) data type\n9     bnb_4bit_use_double_quant=True,       # Double Quantize: quantize the scales too!\n10     bnb_4bit_compute_dtype=torch.bfloat16 # Dequantize to BF16 for matmul (prevents overflow)\n11 )\n12\n13 # 2. Load the Quantized Base Model & Tokenizer\n14 model_id = \"meta-llama/Meta-Llama-3-8B\"\n15 tokenizer = AutoTokenizer.from_pretrained(model_id)\n16\nCollege of Engineering, SUSTech 21 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 24,
+    "text": "QLoRA in Practice: Loading the 4-bit Base Model\n17 model = AutoModelForCausalLM.from_pretrained(\n18     model_id,\n19     quantization_config=bnb_config,\n20     device_map=\"auto\"                     # Auto dispatch to available GPUs\n21 )\n22\n23 # 3. Prepare for Low-Precision Training\n24 # Enables gradient checkpointing & freezes all 4-bit base layers\n25 model = prepare_model_for_kbit_training(model)\nCollege of Engineering, SUSTech 22 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 25,
+    "text": "QLoRA in Practice: LoRA Adapters & Training\nUse the peft  and trl  libraries to inject trainable adapters and fine-tune.\n1 from peft import LoraConfig, get_peft_model\n Python\n2 from transformers import TrainingArguments\n3\n4 # 4. Configure and Inject the LoRA Adapters, same to Lab 9\n5 lora_config = LoraConfig(\n6     r=16,                                  # LoRA rank (size of the adapters)\n7     lora_alpha=32,                         # Scaling factor (usually 2x the rank)\n8     target_modules=[\"q_proj\", \"k_proj\", \"v_proj\", \"o_proj\"], # Attach to Attention layers\n9     task_type=\"CAUSAL_LM\"\n10 )\n11 model = get_peft_model(model, lora_config) # Inject LoRA into the 4-bit model\n12 model.print_trainable_parameters()\n13 ...  # Train the LoRA adapters\nCollege of Engineering, SUSTech 23 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 26,
+    "text": "The Quantization Ecosystem\nNavigating the diverse landscape of tools."
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 27,
+    "text": "The Hugging Face Quantization Ecosystem\nSource: Hugging Face Ecosystem\nhttps://huggingface.co/docs/transformers/quantization \nThere is no “one size fits all” quantization \nmethod. Hugging Face integrates many backends \nto cover all needs.  \nKey Trade-offs to Consider:\n• Hardware Support:  Different backends sup -\nport different quantization methods (e.g. \nNVIDIA: AWQ/GPTQ, CPU: GGUF).\n• Bit Width: 8-bit, 4-bit (standard) are common.\n• Application: Inference v.s. PEFT Fine Tuning.\nCollege of Engineering, SUSTech 25 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 28,
+    "text": "Lab 10 Exercises\nBringing models down to size."
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 29,
+    "text": "Lab 10 Tasks\nTask 1: Linear Quantization ( lab10_quantize.py ) [40 points]\n• Implement affine quantization and dequantization functions.\n• Measure the Mean Squared Error (MSE) between original and dequantized weights.\nTask 2: Granularity Comparison ( lab10_quantize.py ) [30 points]\n• Implement Per-Tensor and Per-Channel quantization.\n• Compare their reconstruction errors on a skewed weight distribution.\nTask 3: QLoRA Fine-Tuning (lab10_qlora.py ) [30 points]\n• Fine-tune a model using QLoRA on the exact same dataset used in Lab 9.\n• Compare the VRAM and training speed against the standard FP16 LoRA baseline.\nCollege of Engineering, SUSTech 27 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 30,
+    "text": "Lab 10 Tasks\nTask 4: Implementing NF4 Quantization ( lab10_nf4.py ) [Bonus]\nNF4 is information-theoretically optimal for Gaussian weights.\n1. Derive the bins. Write a script to find the 16 values that divide the 𝒩︀(0, 1) distrib-\nution into equal-probability regions.\n2. Mapping: Implement a vectorized quantize_nf4(tensor)  function that maps \nweights to these derived bins.\n3. Compare the reconstruction MSE against standard INT4 on real LLM layers.\nHint: Use torch.distributions.normal.Normal.ppf  or scipy.stats.norm.ppf  to \nget the distribution’s inverse CDF (Cumulative Distribution Function, 累积分布函数).\nCollege of Engineering, SUSTech 28 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 31,
+    "text": "Task 4 Supplementary\nTo validate your implementation, you can compare your derived bins :\n[−1.0, −0.7076, −0.5422, −0.4168, −0.3109, −0.2159, −0.1273, −0.0421, 0.0421, 0.1273, \n0.2159, 0.3109, 0.4168, 0.5422, 0.7076, 1.0]\nNote: Your derived bins may differ slightly from the official bitsandbytes  NF4. The official version \nensures an exact 0.0 and uses a specific asymmetric quantization for better hardware efficiency. Our \ntask focuses on the theoretical Gaussian optimal.\nCollege of Engineering, SUSTech 29 / 29"
+  },
+  {
+    "pdf_name": "lab10-quantization.pdf",
+    "page_no": 32,
+    "text": "Happy Coding!"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 1,
+    "text": "LAB 5: Attention Mechanism\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 2,
+    "text": "Outline\nThe Problem with RNNs . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nUnderstanding Attention . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 3\nMulti-Head Attention . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 12\nLab Tasks . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 19\nCollege of Engineering, SUSTech 0 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 3,
+    "text": "The Problem with RNNs"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 4,
+    "text": "Limitations of Sequential Processing\nRNNs process sequences one step at a time:\nThe\n↓\nh₁ →\ncat\n↓\nh₂ →\nsat\n↓\nh₃ →\non\n↓\nh₄ → …\nColor fade = Information from “cat” gets diluted over time\nProblem: Information from early steps gets diluted as it passes through hidden states.\nExample: “The cat, which was hungry and had not eaten for hours, sat on the mat”\n• By the time we reach “sat”, does the model still remember “cat”?\nSolution → Attention Mechanism\nCollege of Engineering, SUSTech 2 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 5,
+    "text": "Understanding Attention"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 6,
+    "text": "The Search Engine Metaphor\nAttention works like a search engine:\nConcept Analogy In Attention\nQuery What you’re looking for Current word asking for context\nKey Index for lookup All words’ “identifiers”\nValue Actual content All words’ actual meanings\nIntuition: For each word (Query), we search through all words (Keys) to find relevant \nones, then retrieve their content (Values).\nCollege of Engineering, SUSTech 4 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 7,
+    "text": "Q, K, V in Action\nSentence: “The cat sat on the mat”\nWhen the word “sat” is the Query:\nQuery “sat” → “Who did the action?”\nKeys “The” “cat” “sat” “on” “the” “mat” → Each word’s id\nValues Meaning vectors for each word\nResult: “sat” attends most to “cat” (subject) and “mat” (object) — the Keys for “cat” \nand “mat” had the highest similarity to the Query for “sat”.\nCollege of Engineering, SUSTech 5 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 8,
+    "text": "Linear Projection to Q, K, V\nWe apply learned Linear Projections (weight matrices) to the input 𝑋:\n𝑋\n(batch, seq, d_model) × 𝑊 𝑄\n(d_model, d_k)\n= 𝑄\n(batch, seq, d_k)\n𝑋\n(batch, seq, d_model) × 𝑊 𝐾\n(d_model, d_k)\n= 𝐾\n(batch, seq, d_k)\n𝑋\n(batch, seq, d_model) × 𝑊 𝑉\n(d_model, d_v)\n= 𝑉\n(batch, seq, d_v)\n• 𝑋: Input sequence embeddings, shape: (batch, seq, d_model)\n• 𝑊 𝑄 , 𝑊 𝐾 : Learned weights, shape: (d_model, d_k) ; 𝑊 𝑉  shape: \n(d_model, d_v)\nCollege of Engineering, SUSTech 6 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 9,
+    "text": "Linear Projection to Q, K, V\n• 𝑄, 𝐾: Projected tensors, shape: (batch, seq, d_k) ; 𝑉  shape: \n(batch, seq, d_v)\n• 𝑄, 𝐾 must be in same shape with a hidden size 𝑑𝑘 (to perform dot products)\n• 𝑉 are not required to be in same hidden shape 𝑑𝑘, but normally: 𝑑𝑘 = 𝑑𝑣\nCollege of Engineering, SUSTech 7 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 10,
+    "text": "SDPA Formula\nThe core attention formula:\nAttention(𝑄, 𝐾, 𝑉 ) = softmax( 𝑄𝐾𝑇\n√𝑑𝑘\n) 𝑉\n1. Compute relevance: 𝑄𝐾𝑇  → “How relevant is each key to my query?”\n2. Normalize: Softmax → “Convert to probabilities”\n3. Weighted sum: Multiply by 𝑉 → “Aggregate relevant values”\n• 𝑑𝑘: Used for matching (similarity) between Query and Key.\n• 𝑑𝑣: Used for the actual content (Value), normally 𝑑𝑣 = 𝑑𝑘, so we only use 𝑑𝑘 for \nrepresent shape.\nCollege of Engineering, SUSTech 8 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 11,
+    "text": "Why Scale by √𝑑𝑘?\nProblem: As dimension 𝑑𝑘 increases, dot products grow larger:\n• For 𝑑𝑘 = 64: dot products are small → softmax gradients are stable\n• For 𝑑𝑘 = 512: dot products become huge → softmax saturates\nSoftmax Saturation:\n1 Input:  [1, 2, 3, 4]      → softmax: [0.03, 0.09, 0.24, 0.64]  ✓ Gradients flow\n2 Input:  [10, 20, 30, 40]  → softmax: [0.00, 0.00, 0.00, 1.00]  ✗ Gradients vanish!\nScaling by √𝑑𝑘 keeps dot products in a reasonable range.\nCollege of Engineering, SUSTech 9 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 12,
+    "text": "Attention Matrix Visualization\nEach row shows what a word “attends to” (pays attention to).\nThe cat sat on the mat\nThe 0.3 0.2 0.2 0.1 0.1 0.1\ncat 0.1 0.4 0.2 0.1 0.1 0.1\nsat 0.1 0.3 0.3 0.1 0.1 0.1\non 0.1 0.1 0.2 0.4 0.1 0.1\nthe 0.1 0.1 0.1 0.1 0.5 0.1\nmat 0.1 0.1 0.1 0.1 0.1 0.5\nKey property: Every word can directly attend to any other word — no sequential \nbottleneck!\nCollege of Engineering, SUSTech 10 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 13,
+    "text": "Causal (Masked) Attention\nProblem: When generating text, we can’t look at future tokens!\nSolution: Apply a causal mask (lower-triangular matrix):\nThe cat sat on the mat\nThe 1 0.0 0.0 0.0 0.0 0.0\ncat 0.4 0.6 0.0 0.0 0.0 0.0\nsat 0.3 0.3 0.4 0.0 0.0 0.0\non 0.2 0.2 0.3 0.3 0.0 0.0\nthe 0.1 0.1 0.2 0.2 0.4 0.0\nmat 0.1 0.1 0.1 0.1 0.2 0.5\nGrey area = Future tokens (masked out during training/inference)\nImplementation: Set upper triangle to −∞ before softmax (they become 0).\nCollege of Engineering, SUSTech 11 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 14,
+    "text": "Multi-Head Attention"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 15,
+    "text": "Why Multiple Heads?\nProblem: A single attention head can only capture one type of relationship.\nExample: “The animal didn’t cross the street because it was too tired”\nDifferent heads can learn different relationships:\n Head 1: Pronoun (“it” → “animal”)\n Head 2: Syntax (“animal” → “cross”)\n Head 3: Semantic (“street” ↔ “cross”)\nThe animal didn't cross the street because it was\nMulti-Head = Multiple “perspectives” looking at the same sequence simultaneously.\nCollege of Engineering, SUSTech 13 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 16,
+    "text": "Multi-Head Attention (MHA)\nHow do we actually implement these “multiple perspectives”?\n→ use multiple sets of 𝑊 𝑄 , 𝑊 𝐾 , 𝑊 𝑉 , called heads\n1. Linear Projections: For each head 𝑖, project the input into lower-dimensional spaces (𝑑𝑘 = 𝑑model\nℎ )\n𝑄𝑖 = 𝑋𝑊 𝑄\n𝑖 , 𝐾𝑖 = 𝑋𝑊 𝐾\n𝑖 , 𝑉𝑖 = 𝑋𝑊 𝑉\n𝑖\n2. Parallel Attention: Compute Scaled Dot-Product Attention (SDPA) for each head.\nhead𝑖 = Attention(𝑄𝑖, 𝐾𝑖, 𝑉𝑖)\n3. Concatenation: Glue the outputs of all ℎ heads back together.\n𝐻 = Concat(head1, …, headℎ )\n4. Final Projection: Apply a final linear (𝑊 𝑂) to mix the information from all heads.\nOutput = 𝐻𝑊 𝑂\nCollege of Engineering, SUSTech 14 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 17,
+    "text": "MHA Architecture Pipeline\nQ\nK\nV\n→ Linear Projections\n(Split into ℎ heads) →\nSDPA Head 1\n...\nSDPA Head ℎ\n→ Concat → Linear 𝑊 𝑂 → Output\nMultiHead(𝑄, 𝐾, 𝑉 ) = Concat(head1, …, headℎ )𝑊 𝑂\nhead𝑖 = Attention(𝑄𝑊 𝑄\n𝑖 , 𝐾𝑊 𝐾\n𝑖 , 𝑉 𝑊 𝑉\n𝑖 )\n• 𝑊 𝑄\n𝑖 , 𝑊 𝐾\n𝑖 ∈ ℝ𝑑model×𝑑𝑘 (Query & Key projections)\n• 𝑊 𝑉\n𝑖 ∈ ℝ𝑑model×𝑑𝑣 (Value projections)\n• 𝑊 𝑂 ∈ ℝℎ𝑑𝑣×𝑑model (Output projection)\nCollege of Engineering, SUSTech 15 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 18,
+    "text": "Grouped Query Attention (GQA) [Bonus Task]\nMotivation: In standard MHA, each Query head has its own Key and Value head.\n• Memory Bandwidth Bound during inference.\n• GQA shares Key/Value heads across multiple Query heads, which reduces memory \nfootprint and improves inference efficiency.\nStructure:\n• Total of ℎ Query heads, divided into 𝐺 groups (each group has ℎ\n𝐺 query heads).\n• All queries in a group share exactly one Key head and one Value head.\n• Multi-Query Attention (MQA) is the extreme case ( 𝐺 = 1) where all ℎ queries share \na single KV pair.\nGQA are widely used in modern LLM: Llama 3, Qwen 3, etc.\nCollege of Engineering, SUSTech 16 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 19,
+    "text": "Comparsion of Q/KV Heads for MHA, GQA, MQA\nMHA\nQ Heads: 6\nKV Heads: 6\nGQA\nQ Heads: 6\nKV Heads: 2\nMQA\nQ Heads: 6\nKV Heads: 1\nCollege of Engineering, SUSTech 17 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 20,
+    "text": "Q, K, V Shape Comparison\nQ, K, V Shape Comparison (Assuming ℎ total heads, 𝐺 groups)\nAttention Type Query Shape Key / Value Shape\nSingle-Head (SDPA) (batch, seq, d_k) (batch, seq, d_k)\nMulti-Head (MHA) (batch, h, seq, d_k) (batch, h, seq, d_k)\nGrouped-Query (GQA) (batch, h, seq, d_k) (batch, G, seq, d_k)\nMulti-Query (MQA) (batch, h, seq, d_k) (batch, 1, seq, d_k)\nCollege of Engineering, SUSTech 18 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 21,
+    "text": "Lab Tasks"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 22,
+    "text": "Lab 5 Exercises\nTask 1: Single-Head Scaled Dot-Product Attention ( lab5_sdpa.py ) [50 points]\n• Implement attention using only torch.matmul  and torch.softmax\n• Include causal mask support (set upper triangle to -inf)\n• Verify output shapes!\nTask 2: Multi-Head Attention Extension ( lab5_mha.py ) [50 points]\n• Re-use your SDPA implementation in task 1\n• Split into multiple heads using view  and transpose\n• Concatenate heads and apply output projection\nTask 3: Grouped Query Attention ( lab5_gqa.py ) [Bonus]\n• Implement a variation of MHA where multiple queries share a single key/value pair.\n• Tip: Use repeat_interleave  to expand K and V to match Q’s head dimension.\nCollege of Engineering, SUSTech 20 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 23,
+    "text": "Hints for Implementation\nFor Task 1:\n1 # Causal mask: prevent attending to future tokens\n Python\n2 mask = torch.tril(torch.ones(seq_len, seq_len))\n3 ...\n4 # Q K matching, Question: Why .transpose(-2, -1)?\n5 scores = torch.matmul(Q, K.transpose(-2, -1))\n6 ...\n7 # Apply mask: set masked positions to -inf before softmax\n8 scores = scores.masked_fill(mask == 0, float('-inf'))\nFor Task 2:\n1 # Reshape for multi-head: (batch, seq, d_model) → (batch, heads, seq, d_k)\n Python\n2 Q = Q.view(batch_size, seq_len, num_heads, d_k).transpose(1, 2)\n3 # Concatenate heads: (batch, heads, seq, d_k) → (batch, seq, d_model)\n4 output = output.transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)\nCollege of Engineering, SUSTech 21 / 21"
+  },
+  {
+    "pdf_name": "lab5-transformer1.pdf",
+    "page_no": 24,
+    "text": "Thanks for Listening!"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 1,
+    "text": "LAB 7: HuggingFace & LLM Evaluation\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 2,
+    "text": "Outline\nThe Hugging Face Ecosystem . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nTokenization Deep Dive . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 6\nGenerative Inference . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 10\nStructuring Prompts . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 16\nLLM Evaluation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 20\nLab 7 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 26\nCollege of Engineering, SUSTech 0 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 3,
+    "text": "The Hugging Face Ecosystem\nThe standard interface for loading, running, and fine-tuning pre-trained language models."
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 4,
+    "text": "Going Industrial\nLabs 3-6: From Scratch\n• Implementing attention formulas\n• Building Transformer blocks\nLab 7: Industrial Scale\n• Using billion-parameter models\n• The transformers  standard API\n• High-performance tokenization\nCollege of Engineering, SUSTech 2 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 5,
+    "text": "What is Hugging Face?\nHugging Face is the standard platform for loading, running, and fine-tuning pre-trained \nLLMs.\nCollege of Engineering, SUSTech 3 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 6,
+    "text": "Recap: The Standard Pipeline\nAlmost every modern LLM follows the same three-step pipeline:\nText → Tokenize → Tensors →\nModel Forward → Logits → Decode → Text\n1 from transformers import AutoTokenizer, AutoModelForCausalLM\n Python\n2 import torch\n3\n4 # 1. Load model & tokenizer\n5 name = \"Qwen/Qwen2.5-0.5B\"\n6 tokenizer = AutoTokenizer.from_pretrained(name)\n7 model = AutoModelForCausalLM.from_pretrained(name)\n8\n9 # 2. Tokenize input text -> Tensors\n10 inputs = tokenizer(\"The capital of France is\", return_tensors=\"pt\")\n11\nCollege of Engineering, SUSTech 4 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 7,
+    "text": "Recap: The Standard Pipeline\n12 # 3. Model Forward -> Logits\n13 with torch.no_grad():\n14     logits = model(**inputs).logits      # shape: (batch, seq_len, vocab_size)\n15     next_token_id = logits[0, -1, :].argmax(dim=-1)\n16\n17 # 4. Decode -> Text\n18 print(tokenizer.decode(next_token_id))   # Output: \"Paris\"\nCollege of Engineering, SUSTech 5 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 8,
+    "text": "Tokenization Deep Dive\nHow text becomes numbers the model can process."
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 9,
+    "text": "Recap: Subword Tokenization (BPE)\nModern models don’t split by words or characters. They use subword tokenization like \nByte-Pair Encoding.\nWord-Level (Too Sparse)\n• “unbelievable” = 1 token\n• “unbelievably” = completely different\nProblem: Huge vocabulary.\nMethod Tokens Count\nWord-level “unbelievable” 1\nSubword-level un | believ | able 3\nSubword-Level (Balanced)\n• “unbelievable” -\n> [\"un\", \"believ\", \"able\"]\n• “unbelievably” -\n> [\"un\", \"believ\", \"ably\"]\nBenefit: Small vocab (30k-150k), han -\ndles unseen words.\nCollege of Engineering, SUSTech 7 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 10,
+    "text": "Inside the HF Tokenizer\n1 tokenizer = AutoTokenizer.from_pretrained(\"Qwen/Qwen2.5-0.5B\")\n Python\n2\n3 # Encode text -> IDs\n4 token_ids = tokenizer.encode(\"Hello, world!\")\n5 print(token_ids)  # [9707, 11, 1879, 0]\n6\n7 # Decode back -> text\n8 text = tokenizer.decode([9707, 11, 1879])\n9 print(text)       # \"Hello, world\"\nSpecial Tokens: Models reserve certain IDs for structural purposes.\n[PAD]  (0)\nPad short sequences\n[BOS]  (1)\nBeginning of text\n[EOS]  (2)\nEnd of generation\nCollege of Engineering, SUSTech 8 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 11,
+    "text": "Recap: Batching & Attention Masks\nMultiple sentences must form a rectangular tensor for GPU processing.\n1 batch = tokenizer([\n Python\n2     \"Hi!\",\n3     \"How are you doing today?\"\n4 ], padding=True, return_tensors=\"pt\")\n5\n6 print(batch[\"input_ids\"])\n7 # [[ 6783,   0,   0,   0,   0,   0],\n8 #  [ 2341, 125, 345, 124, 764,  31]]\n9\n10 print(batch[\"attention_mask\"])\n11 # [[1, 0, 0, 0, 0, 0],\n12 #  [1, 1, 1, 1, 1, 1]]\nWhy attention_mask ?\nWithout it, Self-Attention would \ncompute weights over [PAD]  to-\nkens, distorting the meaning of \n“Hi!”.\nThe mask (0s) forces attention \nscores to -inf  (becomes 0 after \nsoftmax).\nCollege of Engineering, SUSTech 9 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 12,
+    "text": "Generative Inference\nHow language models actually “talk”."
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 13,
+    "text": "Recap: Autoregressive Generation\nLanguage models predict the next token 𝑥𝑡+1 based on context 𝑥1…𝑡.\nProcess: 1. Forward to compute logits → 2. Sample next token → 3. Update context → 4. Repeat \nloop until [EOS] .\nTask 1 Code Logic:\n1 while token != EOS:\n Python\n2     logits = model(input_ids)\n3     # Focus on the LAST token's logits\n4     next_id = sample(logits[..., -1, :])\n5     input_ids += next_id\nGeneration Example:\n• Input: “The capital of France is”\n• Predict: “Paris”\n• New Input: “… is Paris”\n• Predict: “, the”\n• LOOPING …\n• End: Until [EOS]  generated.\nCollege of Engineering, SUSTech 11 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 14,
+    "text": "Recap: Decoding Strategies\nHow do we pick the next token from the logits?\nGreedy Search\nAlways pick the highest probability token \n(argmax ).\n• Good for facts and math\n• Bad for creativity; repetitive loops\nRandom Sampling\nRoll a dice weighted by probabilities \n(torch.multinomial ).\n• Outputs feel natural and varied\n• May occasionally select nonsensical tokens\nTemperature (𝑇) controls sampling:\n𝑃 (𝑥𝑖)=\nexp(𝑙𝑖\n𝑇 )\n∑𝑗\nexp(𝑙𝑗\n𝑇 )\nTemperature effect:\n𝑇 → 0: sharp distribution, nearly greedy\n𝑇 = 1: original distribution\n𝑇 → ∞: uniform distribution, pure random\nCollege of Engineering, SUSTech 12 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 15,
+    "text": "Top-P (Nucleus) Sampling\nTo prevent sampling from the “long tail” of unlikely tokens, we truncate the distribution\nNuclear Set 𝑉 (𝑝) ⊂ 𝑉 : Smallest set of tokens whose cumulative probability exceeds threshold 𝑝.\n∑\n𝑥∈𝑉 (𝑝 )\n𝑃 (𝑥 | 𝑥<𝑡)≥ 𝑝\nTop-P Logic\n1. Sort tokens descending by prob.\n2. Keep until cumulative sum ≥ 𝑝.\n3. Set logits of remaining to −∞.\n4. Sample from surviving tokens.\nAdaptive Truncation:\n• Confident model: Top token = 95% → 𝑉 𝑝 contains only \n1 candidate.\n• Uncertain model: Top token = 10% → 𝑉 𝑝 includes many \ncandidates.\nCollege of Engineering, SUSTech 13 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 16,
+    "text": "Top-P (Nucleus) Sampling\n• Sort tokens by probability then cumulative sum >= p\n• Keep the tokens in the nucleus, then do sampling\nCollege of Engineering, SUSTech 14 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 17,
+    "text": "Decoding in Hugging Face API\ntransformers  provides a built-in generate()  method:\n1 outputs = model.generate(\n Python\n2     input_ids,\n3     max_new_tokens=50,\n4     # Greedy Search (default)\n5     # do_sample=False\n6     # Random Sampling with Temp & Top-P\n7     do_sample=True,\n8     temperature=0.8,\n9     top_p=0.9,\n10     # Optional safeguards\n11     repetition_penalty=1.2,\n12     pad_token_id=tokenizer.eos_token_id\n13 )\n14 print(tokenizer.decode(outputs[0], skip_special_tokens=True))\nCollege of Engineering, SUSTech 15 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 18,
+    "text": "Structuring Prompts\nHow instruct-tuned models expect to be spoken to."
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 19,
+    "text": "Base vs Instruct Models\nBase Models (Pre-trained)\n• Behavior: Next-token prediction.\n• Data: Internet-level raw text (billion-\nlevel tokens).\nInstruct Models (Post-trained)\n• Behavior:\n‣ Answer in dialogue format (Chat \nTemplates);\n‣ Follow complex user instructions;\n‣ Refuse harmful requests (Safety).\n• Data: (Prompt, Answer) pairs.\nPrompt: “What is the capital of France?”\nResponse: “What is the capital of China? What \nis the capital of… ” (× Just completing)\nPrompt: “What is the capital of France?”\nResponse: “The capital of France is Paris. ” (✓ \nDirect answer)\nCollege of Engineering, SUSTech 17 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 20,
+    "text": "Conversational Roles\nInstruct models expect a strict format separating “who is speaking”:\n• System: High-level behavior (“You are a helpful assistant. ”)\n• User: The user’s query\n• Assistant: The model’s response\nDifferent models use different formats!  e.g. ChatML (Qwen, Mistral, etc.) uses \nspecial control tokens to mark:\n1 <|im_start|>user Text\n2 Hi there!<|im_end|>\n3 <|im_start|>assistant\n4 Nice to meet you!<|im_end|>\n5 <|im_start|>user\n6 Can I ask a question?<|im_end|>\nCollege of Engineering, SUSTech 18 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 21,
+    "text": "Chat Templates\nHugging Face handles it automatically:\n1 messages = [\n Python\n2     {\"role\": \"system\", \"content\": \"You are a helpful assistant.\"},\n3     {\"role\": \"user\", \"content\": \"Tell me a joke.\"},\n4 ]\n5 # Automatically uses the correct format for this model\n6 formatted = tokenizer.apply_chat_template(\n7     messages,\n8     tokenize=False,\n9     add_generation_prompt=True  # Appends\n10 )\n11 #For Qwen: \"<|im_start|>system\\nYou are a helpful assistant.<|im_end|>\\n<|im_start|>user\\nTell me a joke.<|im_end|\n>\\n<|im_start|>assistant\\n\"\nKey benefit: One API works for all models (Qwen, Llama, Deepseek, etc.). Each model’s \nChatTemplate format is specified in its configuration.\nCollege of Engineering, SUSTech 19 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 22,
+    "text": "LLM Evaluation\nMeasuring the performance and reliability of language models."
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 23,
+    "text": "Methods of LLM Evaluation\nHow do we know if a model is actually “good”?\nClosed-ended (选择题 MCQ)\n• Nature: Fixed options & determinis -\ntic answers.\n• Tasks: MMLU (MCQ), GSM8K \n(Math)\n• Metric: Accuracy / Exact Match (EM)\nOpen-ended (问答题 FRQ)\n• Nature: Free-form content.\n• Tasks: Dialogue, Summarization\n• Metric: ROUGE / BLEU / LLM-Judge\nManual vs Automatic: Deterministic metrics are fast but struggle with “semantic” \ncorrectness. (See LLM-as-a-judge next).\nCollege of Engineering, SUSTech 21 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 24,
+    "text": "Calculating Evaluation Metrics\nAccuracy & Exact Match (EM)\nAccuracy = 1\n𝑁 ∑\n𝑁\n𝑖=1\n𝕀(̂𝑦𝑖 = 𝑦𝑖)\n• Logic: Direct string-level or label matching.\n• Best for: Deterministic tasks (Math, MCQ).\nBLEU (Precision-based)\n𝑝𝑛 = Countmatch(n-gram)\nCountgen(n-gram)\n• Logic: Percentage of correct words in output.\n• Focus: Precision (Avoids noise).\nROUGE (Recall-based)\nROUGE-N = Countmatch(n-gram)\nCountref(n-gram)\n• Logic: Percentage of reference words captured.\n• Focus: Recall (Covers key points).\nKey Distinction Summary\n• BLEU: “Is the generated text correct?”\n• ROUGE: “Is the generated text complete?”\nBoth rely on 𝑛-gram overlap statistics.\nCollege of Engineering, SUSTech 22 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 25,
+    "text": "Perplexity: Measuring Model Confidence\nBeyond comparing outputs, we can measure how well the model predicts text.\nPerplexity (PPL)\nPPL = exp( 1\n𝑁 ∑\n𝑖\n− log 𝑝(𝑥𝑖 | 𝑥<𝑖))\nAverage “surprise” the model has when \npredicting each token.\nInterpretation:\n• Low PPL : Model finds the text predictable (fits \ntraining distribution)\n• High PPL: Model is “surprised” by the text (unfa -\nmiliar style/content)\n• Compare model quality, detect dataset drift\nKey insight: Perplexity uses the logits you computed in Task 1!\nCollege of Engineering, SUSTech 23 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 26,
+    "text": "Arena Style: Win Rate & Elo Rating\nPairwise Comparison (A/B Test)\n• Users (or Judges) compare two model \noutputs side-by-side.\n• Label: “A is better”, “B is better”.\n• Win Rate: % of victories against a spe -\ncific baseline model (e.g., GPT-4).\nElo Rating System (From Chess Ranking)\nRelative rating where scores update after “match”:\n𝑅′\n𝐴 = 𝑅𝐴 + 𝐾(𝑆𝐴 − 𝐸𝐴)\n• 𝐸𝐴: Expected win prob based on rating difference.\n• 𝑆𝐴: Actual outcome (1: win, 0.5: tie, 0: loss).\nExplore https://arena.ai/leaderboard/text\nCollege of Engineering, SUSTech 24 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 27,
+    "text": "Modern Evaluation: LLM-as-a-judge\nTraditional metrics struggle with “semantic” correctness.\nThe Problem: Semantic Gap\n• Reference: “The apple is red. ”\n• Wrong Answer: “The apple is blue. ” (ROUGE-1: 0.5)\n• Output: “The fruit is crimson. ” (ROUGE-1: 0.25)\n• Metric Score: Low overlap → Actual Quality: High\nThe Solution: LLM-as-a-judge\nUse a stronger model (e.g., GPT-5.4, Claude Opus 4.6) to evaluate.\n• Logic: Model understands synonyms and intent beyond n-gram overlap.\n• “On a scale of 1-10, how helpful is this response?” ➡︎ “The fruit is crimson” (10/10)\nCollege of Engineering, SUSTech 25 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 28,
+    "text": "Lab 7 Exercises\nGet hands-on with Hugging Face abstractions."
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 29,
+    "text": "Lab 7 Exercises\nTask 0: LMArena Judgement [0 points]\n• Go to https://arena.ai/, choose two models to compare.\n• Generate a response from each model to the same prompt.\n• Choose the better response and submit your judgement.\nTask 1: Model Inference Pipeline ( lab7_model_inference.py ) [30 points]\n• Load the models/Qwen2.5-0.5B  with transformers  library.\n• Implement a manual generation loop: logits -> sample -> append -> repeat.\n• Apply temperature scaling and use the provided Top-P filtering helper.\nTask 2: Interactive Chatbot ( lab7_hf_chatbot.py ) [30 points]\n• Build a CLI chatbot using model.generate()  with the same model.\n• Use apply_chat_template  to manage conversation history.\nCollege of Engineering, SUSTech 27 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 30,
+    "text": "Lab 7 Exercises\nTask 3: LLM Evaluation Pipeline ( lab7_metrics.py ) [40 points]\n• Implement perplexity calculation using model logits.\n• Evaluate the model on a 10-question mini-benchmark using log-likelihood.\n• Report perplexity and accuracy metrics.\nCollege of Engineering, SUSTech 28 / 28"
+  },
+  {
+    "pdf_name": "lab7-huggingface.pdf",
+    "page_no": 31,
+    "text": "Happy Coding!"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 1,
+    "text": "LAB 3: Preprocessing & Output Layers\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 2,
+    "text": "Outline\nInput Preprocessing . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nOutput Layers of Language Models . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 8\nDecoding Strategies . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 12\nLab Tasks . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 22\nCollege of Engineering, SUSTech 0 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 3,
+    "text": "Input Preprocessing\nMapping raw text to dense vectors."
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 4,
+    "text": "Word Representations: One-Hot Vectors\nThe simplest way to represent words is using One-Hot Vectors. If our vocabulary has \n𝑁 words, each word is an 𝑁-dimensional vector with a single 1 and the rest 0.\n1 # Vocabulary: [\"cat\", \"dog\", \"car\"]\n Python\n2 cat = [1, 0, 0]\n3 dog = [0, 1, 0]\n4 car = [0, 0, 1]\nProblems with One-Hot Vectors:\n• High Dimensionality & Sparsity: A vocabulary of 50,000 words means vectors of \nlength 50,000, mostly filled with 0s.\n• No Semantic Meaning: The distance between “cat” and “dog” is the same as “cat” \nand “car”. They are all orthogonal (dot product = 0).\nCollege of Engineering, SUSTech 2 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 5,
+    "text": "Dense Embeddings (Word2Vec)\nInstead of sparse vectors, we use dense vectors of fixed size (e.g., 256 or 512 dimen -\nsions) where similar words have similar vectors.\n• This allows the model to capture semantic meaning . (e.g., King − Man +\nWoman ≈ Queen).\n• Dense embeddings are usually learned from data (e.g., Word2Vec, GloVe, or jointly \ntrained with the language model).\nOne-Hot (“cat”)\n[0, 0, 0, …, 1, 0, 0]\nDense Embedding (“cat”)\n[0.82, −0.45, 0.12, 0.99, …, −0.21]\nDense vectors have non-zero cosine similarity for semantically related words!\nCollege of Engineering, SUSTech 3 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 6,
+    "text": "Visualization of Word Embeddings\nVector Analogies: Dense embeddings capture relationships through vector offsets:\nSemantic (Gender): 𝐊𝐢𝐧𝐠 − 𝐐𝐮𝐞𝐞𝐧 ≈ 𝐌𝐚𝐧 − 𝐖𝐨𝐦𝐚𝐧\nSyntactic (Comparative): 𝐁𝐢𝐠𝐠𝐞𝐬𝐭 − 𝐁𝐢𝐠 ≈ 𝐒𝐦𝐚𝐥𝐥𝐞𝐬𝐭 − 𝐒𝐦𝐚𝐥𝐥\nCollege of Engineering, SUSTech 4 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 7,
+    "text": "Tokenization\nBefore we can embed words, we need to split sentences into units called tokens.\n• Word-level: “the quick brown fox” -> [\"the\", \"quick\", \"brown\", \"fox\"]\n• Character-level: “hello” -> [\"h\", \"e\", \"l\", \"l\", \"o\"]\n• Subword-level (BPE): “unhappiness” -> [\"un\", \"happi\", \"ness\"]\nAfter splitting, we map each token to an Integer ID using a predefined Vocabulary \ntable. \"the\" -> 1, \"quick\" -> 2, \"brown\" -> 3\nWhy LLMs use BPE?\n• Balances: Keeps vocabulary size manageable. (Compared to word-level)\n• Robust: Rare words are broken into known sub-units. (e.g. “biochemistry” -> “bio”, “chem”, “istry”)\n(actual BPE splits depend on the learned vocabulary list)\nCollege of Engineering, SUSTech 5 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 8,
+    "text": "PyTorch nn.Embedding\nIn PyTorch, we convert Token IDs to dense vectors using an nn.Embedding  layer. It \nacts as a lookup table.\n1 import torch\n Python\n2 import torch.nn as nn\n3\n4 # Vocab size = 5000, Embedding Dim = 128\n5 embedding_layer = nn.Embedding(num_embeddings=5000, embedding_dim=128, padding_idx=0)\n6\n7 token_ids = torch.tensor([[1, 2, 3]]) # Batch of 1 text, 3 tokens\n8 dense_vectors = embedding_layer(token_ids)\n9\n10 print(dense_vectors.shape) # (1, 3, 128)\nCollege of Engineering, SUSTech 6 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 9,
+    "text": "Special Tokens\nModern tokenizers include special tokens to handle structural information and edge \ncases.\n• <PAD>  (Padding): Makes all sequences in a batch the same length. Usually ignored \nby the loss function and attention mechanism.\n• <BOS>  / <s>  (Beginning of Sentence) : Signals the start of text. Essential for \nautoregressive generation to “kick off” the model.\n• <EOS>  / </s>  (End of Sentence): Tells the model when to stop generating. Without \nthis, the model might loop forever!\n• <UNK>  (Unknown): Replaces words that were not seen during training (not in the \nvocabulary).\nCollege of Engineering, SUSTech 7 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 10,
+    "text": "Output Layers of Language Models\nConverting hidden states to word probabilities."
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 11,
+    "text": "Output Logits\nLanguage model output is projected to vocabulary size via a Linear layer.\n• These raw, unnormalized scores are called Logits.\n• Logits can be any real number ([− inf, inf]).\nCode example:\n1 class LanguageModel(nn.Module):\n Python\n2   def __init__(self, ...):\n3     ... # Other layers\n4     self.output_layer = nn.Linear(128, 5000)  # 5000: vocab size\n5   def forward(self, hidden_state):\n6     ... # Other layers\n7     # hidden_state shape: (batch_size, seq_len, hidden_dim)\n8     logits = self.output_layer(hidden_state)\n9     return logits\nRaw Logits (𝑧)\n−2\n1\n5\n−1\n2\nThe a cat dog apple\nCollege of Engineering, SUSTech 9 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 12,
+    "text": "Softmax\nTo convert logits into a valid probability distribution (all positive, summing to 1), we \napply the Softmax function:\nSoftmax(𝑧𝑖)= exp(𝑧𝑖)\n∑𝑗 exp(𝑧𝑗)\n1 import torch.nn.functional as F\n Python\n2\n3 logits = torch.tensor([[-2.0, 1.0, 5.0, -1.0, 2.0]])\n4 probs = F.softmax(logits, dim=-1)\n5 # probs: [[0.0009, 0.0177, 0.9659, 0.0024, 0.0131]]\nCollege of Engineering, SUSTech 10 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 13,
+    "text": "Visualizing Softmax\nLogits (𝑧) [−2.0, 1.0, 𝟓.𝟎, −1.0, 2.0]\n↓\nSoftmax\n↓\nProbability Distribution (𝑃 )\n0.01 0.05 0.85 0.02 0.07\nThe a cat dog apple\nCollege of Engineering, SUSTech 11 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 14,
+    "text": "Decoding Strategies\nHow do we pick the next word using these probabilities?\n1. Greedy Decoding: Always pick the highest probability word (argmax).\n• Can lead to repetitive, uncreative text.\n2. Random Sampling : Sample from the probability distribution (e.g., \ntorch.multinomial ).\n• Introduces randomness, making text more natural."
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 15,
+    "text": "Visualizing Decoding Strategies\nGreedy Decoding\nPick the highest probability\n0.05 0.1 0.7 0.05 0.1\nResult: Always \"cat\"\nRandom Sampling\nPick any based on probability\n0.05 0.1 0.7 0.05 0.1\nResult: \"cat\" (70%), \"dog\" (10%)…\n“Greedy is predictable; Sampling is creative. ”\nCollege of Engineering, SUSTech 13 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 16,
+    "text": "Why Greedy Fails: Local vs. Global\nThe probability of a sequence is the product of conditional probabilities:\n𝑃(𝑤1, 𝑤2, 𝑤3)= 𝑃(𝑤1)× 𝑃(𝑤2 | 𝑤1)× 𝑃(𝑤3 | 𝑤1, 𝑤2)\nExample: Generating 𝐿 = 3 words (𝑤{<𝑡} is the previous context):\nGreedy Path (𝑤𝑡 is local max)\n• Step 1: 𝑃(The | Start)= 𝟎.𝟔\n• Step 2: 𝑃(quick | The)= 𝟎.𝟒\n• Step 3: 𝑃(fox | The quick)= 𝟎.𝟒\nResult: “The quick fox”\n𝑃 = 0.6 × 0.4 × 0.4 = 𝟎.𝟎𝟗𝟔\nGlobal Optimum (higher total 𝑃 )\n• Step 1: 𝑃(A | Start)= 0.4\n• Step 2: 𝑃(very | A)= 0.8\n• Step 3: 𝑃(good | A very)= 0.9\nResult: “A very good”\n𝑃 = 0.4 × 0.8 × 0.9 = 𝟎.𝟐𝟖𝟖\nGreedy’s Mistake: Maximizes the current prob but ignores those choices constrain the future probabilities.\nCollege of Engineering, SUSTech 14 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 17,
+    "text": "Advanced Decoding: Beam Search\nGreedy decoding (beam width = 1) only considers the local best choice, which might \nlead to a poor global result.\nBeam Search (width = 𝑘):\n• Keeps the top 𝑘 most likely sequences at each step.\n• At step 𝑡 + 1, expands all 𝑘 paths and keeps the top 𝑘 cumulative probabilities.\n• Benefit: Explores a larger search space than Greedy.\nCollege of Engineering, SUSTech 15 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 18,
+    "text": "Beam Search: Computational Process\n1. Expansion: For each of the 𝑘 active beams, the model predicts the next token \ndistribution over the entire vocabulary 𝑉 .\n2. Scoring: Compute the cumulative log-probability for all 𝑘 × 𝑉  possible candi -\ndates.\n3. Selection: Sort all candidates and keep only the top 𝑘 sequences for the next step.\n𝑘 Beams ⟶\nExpand\n𝑘 × 𝑉  Candidates ⟶\nSelection\nNext 𝑘 Beams\nResulting Complexity: 𝑂(𝐿 × 𝑘 × 𝑉 ). 𝑘 times more expensive than Greedy!\nCollege of Engineering, SUSTech 16 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 19,
+    "text": "Beam Search: The Search Tree\nOnly the top 𝑘 paths are kept at each depth.\nCollege of Engineering, SUSTech 17 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 20,
+    "text": "Why not Beam Search?\nWhile Beam Search finds higher probability sequences, it is often avoided for Chatbots \n(e.g., ChatGPT).\n• High Computational Complexity : 𝑂(𝐿 × 𝑘 × 𝑉 ) is much slower than Greedy/\nSampling decoding (which is 𝑂(𝐿 × 𝑉 )).\n• Generic Output : High-probability text is often safe but repetitive (e.g., “I don’t \nknow, ” “I think that… ”).\n• Lack of Diversity: The 𝑘 beams often become almost identical.\nSolution: Modern LLMs prefer Sampling with Temperature  (Top- 𝑝, Top- 𝑘) to \nmaintain creativity and variety.\nCollege of Engineering, SUSTech 18 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 21,
+    "text": "Temperature Scaling\nWe can adjust the “randomness” by dividing logits by a Temperature (𝑇 ) before \nsoftmax.\nSoftmax(𝑧𝑖\n𝑇 )\n• 𝑇 = 1.0: Standard Softmax.\n• 𝑇 < 1.0 (e.g., 0.5): Makes the distribution “sharper”. High probabilities get higher, \nmaking text more deterministic and conservative.\n• 𝑇 > 1.0 (e.g., 2.0): Makes the distribution “flatter”. Probabilities become more \nuniform, making text more random and creative.\nCollege of Engineering, SUSTech 19 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 22,
+    "text": "Visualizing Temperature Scaling\nLow T (0.1)\n“Confident/Sharp”\nNormal T (1.0)\n“Standard”\nHigh T (2.0)\n“Random/Flat”\n0 0 0.99 0 0.01 0.05 0.15 0.6 0.1 0.1 0.15 0.2 0.25 0.2 0.2\n𝑇 ↓ Distribution becomes Sharper (Focus on top choice)\n𝑇 ↑ Distribution becomes Flatter (Uniform randomness)\nCollege of Engineering, SUSTech 20 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 23,
+    "text": "Summary: The Full LLM Pipeline\nInput Text\n“The cat… ”\n→ Preprocessing\nTokens & IDs\n→ Embedding\nDense Vectors\n→ Continue\n⟹\n⟹ LLM (Model)\nHidden States\n→ Output Layer\nLogits & Probs\n→ Decoding\nNext Token ID\n⤵︎\nAutoregressive\nLoop\nAutoregressive Loop:\nThe predicted token is added back to the input and the process repeats!\n(until <|EOS|>  special token is generated or max length is reached)\nCollege of Engineering, SUSTech 21 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 24,
+    "text": "Lab Tasks\nComplete the lab exercises."
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 25,
+    "text": "Pre-trained Embeddings: GloVe\nGloVe (Global Vectors for Word Representation) is a popular pre-trained embed -\nding model developed by Stanford.\n• GloVe: Learns by factorizing a global word-word co-occurrence matrix.\n‣ It captures the ratio of co-occurrence probabilities between words.\n‣ “Ice” is more likely to co-occur with “solid” than “steam”.\n‣ “Water” co-occurs with both “solid” and “steam”.\n• Vocabulary size: 400,000 unique words.\n• Embedding dimension: 50.\nCollege of Engineering, SUSTech 23 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 26,
+    "text": "Lab Exercises\nTask 1: Real Word Embeddings (task1_embeddings.py ) [30 points]\n• Implement Cosine Similarity manually.\n• Verify semantic clustering and Word Analogies (e.g., 𝐐𝐮𝐞𝐞𝐧 − 𝐖𝐨𝐦𝐚𝐧 +\n𝐌𝐚𝐧 ≈ 𝐊𝐢𝐧𝐠).\nTask 2: The Embedding Matrix ( task2_tokenization.py ) [30 points]\n• Explore a Real-world Vocabulary (GloVe) with 400,000+ words.\n• Implement Manual Lookup and proof its equivalence to One-hot multiplication.\nTask 3: Logits, Softmax & Top-K (task3_softmax.py ) [40 points]\n• Implement Softmax manually with numerical stability trick (𝑥 − max(𝑥)).\n• Observe Temperature scaling effects (𝑇 = 0.1 vs 𝑇 = 5.0).\n• Implement Top-K Filtering and sample from the filtered distribution.\nCollege of Engineering, SUSTech 24 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 27,
+    "text": "Lab Exercises\nTask 4 (Optional): Beam Search Implementation ( task4_beam_search.py ) \n[Bonus]\n• Implement a basic two-step Beam Search walkthrough to understand the expansion/\nselection cycle.\n• Discussion: Derive the 𝑂(𝐿 × 𝑘 × 𝑉 ) complexity and discuss potential optimization.\nCollege of Engineering, SUSTech 25 / 25"
+  },
+  {
+    "pdf_name": "lab3-preprocessing.pdf",
+    "page_no": 28,
+    "text": "Thanks for Listening!"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 1,
+    "text": "LAB 6: Full Transformer Architecture\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 2,
+    "text": "Outline\nRecap: What We’ve Built So Far . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nPositional Encoding . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 3\nResidual Connections & Layer Normalization . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 13\nCross-Attention . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 20\nTransformer Blocks . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 24\nLab 6 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 31\nCollege of Engineering, SUSTech 0 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 3,
+    "text": "Recap: What We’ve Built So Far\nReview Lab 5 achievements and identify the remaining building blocks for a complete \nTransformer."
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 4,
+    "text": "What We’ve Built So Far\n✅ Already Done in Lab Course\n• Scaled Dot-Product Attention\n• Multi-Head Mechanism\n• Causal Masking\n🚧 What is still missing? (Lab 6)\n• Positional Encoding\n• Residual & LayerNorm\n• Cross-Attention\n• Full Transformer Blocks\nCollege of Engineering, SUSTech 2 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 5,
+    "text": "Positional Encoding\nInject sequence order into permutation-invariant attention via sinusoidal functions."
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 6,
+    "text": "The Problem: Attention is Order-Agnostic\nSelf-Attention is permutation invariant.\n“The cat sat on the mat”\nToken positions: 0, 1, 2, 3, 4, 5\n“mat the on sat cat The”\nShuffled positions: 5, 4, 3, 2, 1, 0\nFor the attention formula Attention(𝑄,𝐾,𝑉 ), these two sentences produce identical \nrepresentations if we ignore token positions!\nSolution: Add position information to embeddings.\nCollege of Engineering, SUSTech 4 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 7,
+    "text": "Sinusoidal Positional Encoding\nSinusoidal Positional Encoding Formula:\nPE(pos,2𝑖)= sin( pos\n10000\n(2 𝑖\n𝑑 model\n)\n)\nPE(pos,2𝑖+1)= cos( pos\n10000\n(2 𝑖\n𝑑 model\n)\n)\nParameters:\n• pos: Position of the token in the sequence (0,1,2,…)\n• i: Dimension index (0,1,2,…, 𝑑model\n2 − 1)\nCombined with token embedding: 𝑋 = 𝐸 + PE (element-wise addition)\nCollege of Engineering, SUSTech 5 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 8,
+    "text": "How Sinusoidal PE Works\nEach dimension encodes a different fre -\nquency:\n𝜔𝑖 = 1/10000(2𝑖/𝑑model)\n• Dimension 0 (𝑖 = 0): 𝜔 = 1 → one cycle per \nposition\n• Dimension 64 ( 𝑖 = 32): 𝜔 ≈ 0.1 → slower \noscillation\nResult: Each position gets a unique “signature” \nacross all dimensions.\nAnalogy: GPS coordinates\n• Latitude + Longitude = unique \nlocation\n• Multiple sinusoids at different \nfrequencies = unique position\nCollege of Engineering, SUSTech 6 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 9,
+    "text": "Visualizing Different Frequencies\n• High frequency (𝑖 = 0): Rapid oscillations → distinguishes adjacent positions\n• Medium frequency (𝑖 = 32): Moderate oscillations → phrase-level patterns\n• Low frequency (𝑖 = 127): Slow oscillations → distinguishes distant positions\nCollege of Engineering, SUSTech 7 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 10,
+    "text": "The Full Positional Encoding Matrix\n• Each row: A unique vector for that position\n• Left side (low i): High-frequency ripples → encode local relative positions\n• Right side (high i): Low-frequency waves → encode long-range dependencies\nCollege of Engineering, SUSTech 8 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 11,
+    "text": "Key Property: Relative Position Encoding\nGoal: Enable learning relative positions, not just absolute positions.\nDesired property: PEpos+𝑘 = PEpos ⋅ 𝑀𝑘 where 𝑀𝑘 depends only on offset 𝑘\nDerivation: PEpos+𝑘,2𝑖 = sin((pos + 𝑘)𝜔𝑖)\n= sin(pos 𝜔𝑖)⋅ cos(𝑘𝜔𝑖)+ cos(pos 𝜔𝑖)⋅ sin(𝑘𝜔𝑖)\n= PEpos,2𝑖 ⋅ cos(𝑘𝜔𝑖)+ PEpos,2𝑖+1 ⋅ sin(𝑘𝜔𝑖)\nFor each pair (2𝑖,2𝑖 + 1): 𝑀2𝑖\n𝑘 = (cos(𝑘𝜔𝑖 )\n− sin(𝑘𝜔𝑖 )\nsin(𝑘𝜔𝑖 )\ncos(𝑘𝜔𝑖 ))\nAttention can learn “Relative” patterns 𝑘 = (𝑖 − 𝑗) rather than solely absolute 𝑖.\nExample: Suppose “the” is at pos = 7 and “cat” is at pos = 10 (offset 𝑘 = 3).\nThe attention component PE10 ⋅ PE7 reduces to a function of 𝑀3.\nThis positional score will be identical whether the words are at (10,7) or (50,47).\nCollege of Engineering, SUSTech 9 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 12,
+    "text": "Key Property: Extrapolation & Efficiency\nWhile learnable embeddings (𝐸 + 𝑊pos) are common, the sinusoidal version offers \nunique advantages:\n1. Extrapolation\nCan generalize to sequence lengths \nlonger than those seen during training.\n2. Efficiency\nParameter-free; memory-efficient and \nprevents overfitting on specific indices.\nWhy can it Extrapolate? (Relative Patterns)\n• Sequence Length Extension: Train on max pos = 512, but infer up to pos = 1500.\n• Shift Invariance: Since the attention score reduces to a function of the relative offset \n𝑀𝑘, the model can seamlessly apply learned logical patterns (e.g., “ +3 positions \nahead”) even at completely unseen absolute positions like 𝑝 = 1500.\nCollege of Engineering, SUSTech 10 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 13,
+    "text": "PyTorch: Positional Encoding\n1 class PositionalEncoding(nn.Module):\n Python\n2     def __init__(self, d_model, max_len=5000):\n3         super().__init__()\n4         pe = torch.zeros(max_len, d_model)\n5         position = torch.arange(0, max_len).unsqueeze(1)\n6         div_term = torch.exp(torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))\n7         pe[:, 0::2] = torch.sin(position * div_term)  # even indices\n8         pe[:, 1::2] = torch.cos(position * div_term)  # odd indices\n9         self.register_buffer('pe', pe)  # not a parameter, but saved\n10     def forward(self, x):\n11         return x + self.pe[:x.size(1)]  # x: (Batch, Seq_Len, d_model)\nKey points:\n• register_buffer : Saves tensor with model (so do not compute every forward pass), \nbut not trainable.\n• Slicing pe[:x.size(1)] : Supports variable sequence lengths.\nCollege of Engineering, SUSTech 11 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 14,
+    "text": "Modern Choice of Positioning: RoPE\nModern Choice: Rotary Position Embedding (RoPE)  (used in Llama, Qwen, \nDeepSeek) — instead of adding a position vector, it rotates query and key vectors:\n(𝑅𝑚𝑞)𝑇 (𝑅𝑛𝑘)= 𝑞𝑇 𝑅𝑚−𝑛𝑘\nEnsuring that attention scores depend only on the relative distance 𝑚 − 𝑛.\nWhy RoPE?\n• Relative Dist: Purely depends on |𝑚 − 𝑛|, enabling natural distance awareness.\n• Scaling: Highly compatible with context length extension (e.g., 128k+).\n• Stability: Preserves vector norms during positioning, preventing embedding “drift. ”\nCollege of Engineering, SUSTech 12 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 15,
+    "text": "Residual Connections & Layer Normalization\nEnable stable training of deep Transformer stacks with skip connections and Pre-LN."
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 16,
+    "text": "The Challenge: Training Deep Networks\nWhy do we need deep networks?\n• More layers → more capacity to learn complex patterns.\n• Scaling Laws: Deeper/wider models perform better.\nModern LLMs have 𝐿 > 50 layers (e.g., Original Transformer: only 6 layers, GPT-3: 96, \nQwen3.5: 60, but wider).\nProblem: Gradients are multiplied 𝐿 times via chain rule: ∏𝐿\n𝑖=1(𝜕𝑓𝑖)/(𝜕𝑓𝑖−1)\n1. Vanishing Gradients\nEach factor < 1 → product → 0\n2. Exploding Gradients\nEach factor > 1 → product → ∞\nSolution: Use Residual Connections (Skip Connections), and Normalization.\nCollege of Engineering, SUSTech 14 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 17,
+    "text": "Residual Connections\nCore Idea: Learn the residual instead of \nthe full mapping.\nOutput 𝑓(𝑥)= 𝑥+ 𝑔(𝑥)\nBenefits:\n• Gradient flows directly through iden -\ntity path 𝑥.\n• Enables training very deep networks \n(100+ layers).\nCollege of Engineering, SUSTech 15 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 18,
+    "text": "Layer Normalization (LN)\nAnother deep network challenge:  Input distributions shift across layers during \ntraining. Normalization can stabilize this.\nWhy not Batch Normalization (BN)? (widely used before Transformer)\n1. Transformer Input: Sequences have variable lengths within a batch.\n2. Transformer Training: Batch statistics are unstable for small batch sizes.\nLayer Normalization: Normalize across features for each sample independently.\nLayerNorm(𝑥)= 𝛾 ⋅ 𝑥− 𝜇\n𝜎 + 𝛽\n• 𝜇, 𝜎: Mean and std over feature dimension\n• 𝛾, 𝛽: Learnable scale and shift\nCollege of Engineering, SUSTech 16 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 19,
+    "text": "Modern Choice of Normalization: RMSNorm\nModern Variant: RMSNorm (used in Llama, Qwen, DeepSeek) — drops the mean \ncentering, normalizes by root-mean-square only:\nRMSNorm(𝑥)= 𝛾 ⋅ 𝑥\n√1\n𝑑 ∑𝑑\n𝑖=1 𝑥2\n𝑖 + 𝜀\nSimpler & faster, with comparable performance.\nWhy RMSNorm?\n• It is observed that mean centering (𝑥− 𝜇) in LayerNorm adds computation but \ncontributes little to training stability.\n• RMSNorm removes it, saving compute with no obvious accuracy loss.\nCollege of Engineering, SUSTech 17 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 20,
+    "text": "Pre-LN vs Post-LN\nPost-LN (Original Transformer)\n𝑥 = LayerNorm(𝑥+ Sublayer(𝑥))\nPre-LN (GPT-3, Llama, etc.)\n𝑥 = 𝑥+ Sublayer(LayerNorm(𝑥))\nGradient flow via chain rule:\n• Post-LN: 𝜕𝑥out\n𝜕𝑥in\n passes through LayerNorm —— skip path blocked.\n• Pre-LN: 𝜕𝑥out\n𝜕𝑥in\n= 1+ Other Term —— skip path preserved.\nWhy Pre-LN is more stable: The residual path remains uninterrupted — gradients \ncan skip all sublayers and flow directly to earlier layers.\nCollege of Engineering, SUSTech 18 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 21,
+    "text": "PyTorch: Pre-LN Residual Block\n1 class PreLNResidualBlock(nn.Module):\n Python\n2     def __init__(self, d_model):\n3         super().__init__()\n4         self.norm = nn.LayerNorm(d_model) # or use nn.RMSNorm(d_model)\n5\n6     def forward(self, x, sublayer_output):\n7         # Pre-LN pattern: norm -> sublayer -> add\n8         return x + sublayer_output(self.norm(x))\nUsage in Transformer Block:\n1 # Inside TransformerEncoderBlock\n Python\n2 x = self.residual1(x, lambda h: self.self_attn(h, h, h)[0])\n3 x = self.residual2(x, lambda h: self.ffn(h))\nKey pattern: The lambda wraps the sublayer so it can be called with normalized input.\nCollege of Engineering, SUSTech 19 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 22,
+    "text": "Cross-Attention\nBridge encoder and decoder by attending across two different sequences."
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 23,
+    "text": "Recap: Self-Attention\nIn Self-Attention, Query, Key, and Value all come from the same sequence.\nAttention(𝑄,𝐾,𝑉 )= softmax(𝑄𝐾𝑇\n√𝑑𝑘\n)𝑉\nInput Sequence 𝑋 ⟶ Linear Projections ⟶ 𝑄,𝐾,𝑉\n• Every position attends to every other position.\n• Captures relationships within a single sequence.\nCollege of Engineering, SUSTech 21 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 24,
+    "text": "Cross-Attention: Bridging Two Sequences\nIn Cross-Attention, Query comes from one sequence, while Key and Value come from \nanother.\nSelf-Attention\n𝑋 → 𝑄,𝐾,𝑉\nAll from same sequence\nCross-Attention\n𝑌 → 𝑄 (Query)\n𝑋 → 𝐾,𝑉  (Key, Value)\nFrom different sequences\nExample: Chinese → English Translation\nInput Sequence (Source: 中文)\n“我” “爱” “你”\n→ 𝐾,𝑉 →\nOutput Sequence (Target: Eng-\nlish)\n“I” “love” “you”\nResult: “love” attends strongly to “爱” (the relevant source word in other sequence).\nCollege of Engineering, SUSTech 22 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 25,
+    "text": "PyTorch: Cross-Attention\n1 # Option 1: nn.MultiheadAttention\n Python\n2 self.cross_attn = nn.MultiheadAttention(d_model, num_heads, batch_first=True)\n3 # Option 2: Your Lab 5 MHA implementation\n4 self.cross_attn = MultiHeadAttention(d_model, num_heads)\n5 # In forward:\n6 attn_output, _ = self.cross_attn(\n7     decoder_hidden,        # from decoder\n8     encoder_output,        # from encoder\n9     encoder_output         # from encoder\n10 )\nTensor shapes:\n• 𝑄: shape=(𝐵,𝑇dec,𝑑model) — from decoder (target sequence)\n• 𝐾,𝑉 : shape=(𝐵,𝑇enc,𝑑model) — from encoder (source sequence)\nKey difference from self-attention: query  and key/value  from different sources.\nCollege of Engineering, SUSTech 23 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 26,
+    "text": "Transformer Blocks\nAssemble sub-layers into Encoder, Decoder-Only, and Encoder-Decoder blocks."
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 27,
+    "text": "The Encoder Block\nOne Encoder Block = two sub-layers with Pre-LN residual connections:\n𝑥 → LN → Self-Attention → (+) → LN → FFN → (+) → 𝑦\nSelf-Attention\nEvery position attends to all positions\nSelf-Attention\nFeed-Forward Network (FFN)\nFFN(𝑥)= ReLU(𝑥𝑊1 + 𝑏1)𝑊2 + 𝑏2\n(+) represents a Residual Connection\nKey properties:\n• Input/Output shape: (𝐵,𝑇,𝑑model) — identical shape enables stacking 𝑁 blocks\n• No masking — each token sees the entire sequence\nRepresentative models: BERT (for understanding, classification).\nCollege of Engineering, SUSTech 25 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 28,
+    "text": "Activation Variants: SwiGLU\nModern Choice: SwiGLU (used in Llama, Qwen, DeepSeek) — a Gated Linear Unit \n(GLU) variant that replaces ReLU in the FFN:\nSwiGLU(𝑥,𝑊,𝑉 ,𝑏,𝑐)= Swish(𝑥𝑊 + 𝑏)⋅ (𝑥𝑉 + 𝑐)\nWhere Swish(𝑥)= 𝑥⋅ 𝜎(𝛽𝑥). It is the current state-of-the-art for LLM FFNs.\nWhy SwiGLU?\n• Gating Mechanism: Allows the network to learn which information to pass through \nmore effectively than simple ReLU.\n• Smoothness: Swish is a smooth, non-monotonic function, which often results in \nbetter optimization and performance in deep models.\nCollege of Engineering, SUSTech 26 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 29,
+    "text": "PyTorch: Encoder Block\n1 class TransformerEncoderBlock(nn.Module):\n Python\n2     def __init__(self, d_model, num_heads, d_ff):\n3         super().__init__()\n4         self.norm1 = nn.LayerNorm(d_model)\n5         self.norm2 = nn.LayerNorm(d_model)\n6         self.self_attn = nn.MultiheadAttention(d_model, num_heads, batch_first=True)\n7         self.ffn = nn.Sequential(\n8             nn.Linear(d_model, d_ff),\n9             nn.ReLU(),\n10             nn.Linear(d_ff, d_model)\n11         )\n12     def forward(self, x):\n13         norm_x = self.norm1(x)  # Pre-LN\n14         attn_out, _ = self.self_attn(norm_x, norm_x, norm_x)  # Self-Attention\n15         x = x + attn_out  # Residual Connection\n16         x = x + self.ffn(self.norm2(x))  # Pre-LN FFN\n17         return x\nCollege of Engineering, SUSTech 27 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 30,
+    "text": "The Decoder Block (Decoder-Only)\nA Decoder Block has the same structure as an Encoder, but uses Causal Masking:\n𝑥 → LN → Masked Self-Attn → (+) → LN → FFN → (+) → 𝑦\nCausal Masking\nToken at position 𝑡 can only attend to \npositions ≤ 𝑡\nPrevents “seeing the future” during generation \n(Recap from Lab 5)\nFFN\nSame position-wise transform\nAutoregressive Generation\nGenerates tokens one-by-one\nEach new token is conditioned on all previous tokens\nSame building blocks as Encoder — the only difference is the causal attention mask.\nRepresentative models: GPT, Llama, Qwen (for text generation, chat).\nCollege of Engineering, SUSTech 28 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 31,
+    "text": "The Encoder-Decoder Decoder Block\nIn an Encoder-Decoder model, the Decoder Block gains a Cross-Attention sub-layer:\n𝑥 → LN → Masked Self-\nAttn → (+) → LN → Cross-Attn → \n(+) → LN → FFN → (+) → 𝑦\n↑\nEncoder Output KV\nMasked Self-Attn\nCausal mask on target se -\nquence\nCross-Attn (No Mask)\n𝑄 from decoder\n𝐾,𝑉  from encoder output\nFFN\nSame position-wise trans -\nform\nRepresentative models: Original Transformer, T5 (for translation, summarization).\nCollege of Engineering, SUSTech 29 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 32,
+    "text": "The Full Encoder-Decoder Architecture\nEncoder\n1. Input Embedding + Positional Encoding\n2. Stack of 𝑁 Encoder Blocks\n• Each: Self-Attn + FFN (with Pre-LN)\nDecoder\n1. Output Embedding + Positional Encoding\n2. Stack of 𝑁 Decoder Blocks\n• Each: Masked Self-Attn + Cross-Attn + FFN\n3. Final Linear + Softmax\nModern trend: Decoder-only dominates because it’s sim-\npler to scale and fine-tune. Transformer Architecture\nCollege of Engineering, SUSTech 30 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 33,
+    "text": "Lab 6 Exercises\nBuild a complete Transformer step by step: Encoder Block → Decoder Block → Full Assembly."
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 34,
+    "text": "Lab 6 Exercises\nTask 1: Encoder Block ( lab6_encoder.py ) [30 points]\n• Implement TransformerEncoderBlock  (__init__  + forward ).\n• Build the 2-sublayer Pre-LN residual pattern from scratch.\n• Use nn.MultiheadAttention  for Self-Attention.\nTask 2: Decoder Block ( lab6_decoder.py ) [30 points]\n• Implement TransformerDecoderBlock  (__init__  + forward ).\n• Extend the Encoder pattern: add Cross-Attention as a 3rd sub-layer.\nTask 3: Full Transformer ( lab6_transformer.py ) [40 points]\n• Implement __init__ , encode() , decode() , and forward() .\n• Wire embeddings, positional encoding, encoder/decoder stacks, and output projec -\ntion.\nCollege of Engineering, SUSTech 32 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 35,
+    "text": "Lab 6 Exercises\nTask 4 (Optional): Matrix-based RoPE ( lab6_slow_rope.py ) [Bonus]\n• Construct the block-diagonal rotation matrix in get_rope_matrix() .\n• Apply the rotation using pure matrix multiplication in apply_rope_matrix() .\n• Extract matrix diagonals and plot the rotation heatmaps.\n• Discussion: Analyze implementation efficiency and potential optimizations.\nCollege of Engineering, SUSTech 33 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 36,
+    "text": "Lab 6 Exercises\nRoPE Implementation Requirements\n1. Formula (𝜃𝑖 computation):\nThe base angle for the 𝑖-th dimension pair is 𝜃𝑖 = 10000−2 𝑖\n𝑑 , where 𝑖 ∈ [0, 𝑑\n2 − 1]. For \na token sequence at position 𝑚, the scaled angle is 𝑚𝜃𝑖.\n2. Matrix Construction:\nConstruct the true (𝑑model,𝑑model) block-diagonal rotation matrix 𝑅𝑚  where each 2 ×\n2 block is:\n𝑅𝑚,𝑖 = (cos(𝑚𝜃𝑖)\nsin(𝑚𝜃𝑖)\n− sin(𝑚𝜃𝑖)\ncos(𝑚𝜃𝑖))\nCollege of Engineering, SUSTech 34 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 37,
+    "text": "Lab 6 Exercises\nThe final matrix should look like:\n𝑅𝑑\nΘ,𝑚 =\n(\n cos 𝑚𝜃1\nsin 𝑚𝜃1\n0\n0\n⋮\n− sin 𝑚𝜃1\ncos 𝑚𝜃1\n0\n0\n⋮\n0\n0\ncos 𝑚𝜃2\nsin 𝑚𝜃2\n⋮\n0\n0\n− sin 𝑚𝜃2\ncos 𝑚𝜃2\n⋮\n…\n…\n…\n…\n⋱)\n\nImplement Functions:\n• get_rope_matrix : Compute 𝜃, multiply by all positions 𝑚, calculate cos / sin, then \nlayout the [max_len, d_model, d_model]  tensor filled with these 2 × 2 blocks \nalong the diagonal.\n• apply_rope_matrix : Use torch.matmul  to multiply the queries/keys: 𝑞rope = 𝑞𝑅.\nCollege of Engineering, SUSTech 35 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 38,
+    "text": "Hints for Implementation\nFor Task 1 (Encoder Block):\n1 # Pre-LN residual pattern (same for each sub-layer):\n Python\n2 norm_x = self.norm1(x)\n3 attn_out, _ = self.self_attn(norm_x, norm_x, norm_x)\n4 x = x + attn_out  # residual connection\nFor Task 2 (Decoder Block):\n1 # Sub-layer 2: Cross-Attention — note Q vs K/V sources\n Python\n2 norm_x = self.norm2(x)\n3 attn_out, _ = self.cross_attn(query=norm_x, key=enc_output, value=enc_output)\n4 x = x + attn_out\nCollege of Engineering, SUSTech 36 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 39,
+    "text": "Recommended Reading\nEverything About Transformers\n• A comprehensive visual guide to Transformer architecture.\n• https://www.krupadave.com/articles/everything-about-transformers\nRotary Position Embedding (RoPE)\n• Course Material: Lecture 3 (理论课课件)\n• EleutherAI Blog: Rotary Embeddings: A Relative Revolution\nFlashAttention / Online Softmax (Covered in Lecture 6)1\n• A CUDA kernel implementation of FlashAttention for learning purposes:\n• LeetCUDA: FlashAttention Kernel and LeetCUDA: Online Softmax Kernel\n1Involves low-level CUDA kernel programming (Tiling, CUTLASS). Not part of COE 201 lab requirements — students with \nGPU programming experience are welcome to explore independently.\nCollege of Engineering, SUSTech 37 / 37"
+  },
+  {
+    "pdf_name": "lab6-transformer2.pdf",
+    "page_no": 40,
+    "text": "Let’s build a Transformer!"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 1,
+    "text": "LAB 4: Recurrent Neural Networks\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 2,
+    "text": "Outline\nSequence Modeling Motivation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nUnderstanding RNN . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 4\nImplementation in PyTorch . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 10\nLab Tasks . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 16\nCollege of Engineering, SUSTech 0 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 3,
+    "text": "Sequence Modeling Motivation"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 4,
+    "text": "The Problem with Feedforward Networks\nProblem: Standard feed-forward neural networks treat each input independently. But \nmany real-world tasks involve sequential data:\n• Text: “I love this movie”\n• Time series data: Stock prices, sensor data\nExample1 (text): “The movie was not good” vs “The movie was good, not bad”\n• Same words, different meaning - order matters!\nExample2 (stock price):\nCollege of Engineering, SUSTech 2 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 5,
+    "text": "Feedforward vs. Recurrent\nSolution: A network that can remember previous inputs (need memory!).\nFeedforward NN:\n• Each input processed independently\n• No memory of past inputs\nRecurrent NN:\n• Maintains a hidden state  carries in -\nformation from previous steps\nCollege of Engineering, SUSTech 3 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 6,
+    "text": "Understanding RNN"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 7,
+    "text": "RNN Architecture: The RNN Cell\nAn RNN processes sequences one step at a time, maintaining a hidden state:\n𝐻𝑡 = tanh(𝑊ℎ 𝐻𝑡−1 + 𝑊𝑥 𝑥𝑡 + 𝑏)\nWhere:\n• 𝑥𝑡: input at time step 𝑡\n• 𝐻𝑡−1: hidden state from previous step\n• 𝐻𝑡: new hidden state (output)\n• 𝑊ℎ , 𝑊𝑥 , 𝑏: learnable parameters  \nCollege of Engineering, SUSTech 5 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 8,
+    "text": "Time Unrolling\nAn RNN unrolled in time is just a deep network with shared weights:\nKey insight: The same parameters are used at every time step!\nCollege of Engineering, SUSTech 6 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 9,
+    "text": "The Hidden State as “Summary”\nThink of the hidden state 𝐻𝑡 as a “running summary” of the sequence.\nThe Mental Model:\n• 𝐻0: “I’ve seen nothing yet”\n• 𝐻1: “I’ve seen ‘The’”\n• 𝐻2: “I’ve seen ‘The cat’”\n• 𝐻𝑡: “I’ve seen everything from step 0 to 𝑡”\nInformation Accumulation: At each step, we \nblend the new input ( 𝑥𝑡) with our previous \nmemory (𝐻{𝑡−1}).\n1 # Conceptual update\n Python\n2 memory = 0\n3 for word in sentence:\n4     memory = combine(memory, word)\n5\n6 # The final 'memory' holds\n7 # the context of the\n8 # entire sentence!\nCollege of Engineering, SUSTech 7 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 10,
+    "text": "The Problem with Standard RNNs\nThe \nExample: \"I grew up in France... [100 words] ... I speak fluent [?]\"\nTo predict “French”, the model must remember “France” from 100 steps ago.\n1. Vanishing Gradients\n• Gradients multiplied by 𝑊ℎ every step.\n• If 𝑊ℎ is small, the signal “fades”.\n• Intuition: The model forgets “France” \nby the time it reaches “French”.\n2. Exploding Gradients\n• If 𝑊ℎ is large, gradients grow exponen -\ntially.\n• Result: Parameters explode (NaN ).\n• Solution: Gradient Clipping.\nCollege of Engineering, SUSTech 8 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 11,
+    "text": "Beyond Vanilla RNN: LSTM & GRU\nStandard RNNs struggle with long-term memory due to vanishing gradients.\nModern Gated RNNs:\n• LSTM (Long Short-Term Memory)\n• GRU (Gated Recurrent Unit)\n• Use “Gates” to protect memory, al -\nlowing gradients to flow over hun-\ndreds of steps.\nPyTorch Implementation:\nOne-line drop-in replacement!\n1 # Just replace RNN with LSTM\n Python\n2 self.rnn = nn.LSTM(embed_dim, hidden_dim,\n3                    batch_first=True)\nWhile LSTM/GRU improved things, they are still sequential (slow 𝑂(𝑁 ) for-loop).\n• This Course: We won’t dwell on the complex internal gates of LSTM/GRU.\n• Next Step: We will soon introduce Transformers.\nCollege of Engineering, SUSTech 9 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 12,
+    "text": "Implementation in PyTorch"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 13,
+    "text": "Sequence Tensor Shapes\nCritical tensor shapes when processing sequences in PyTorch:\nData Component Shape Meaning\nInput Data (Batch, Seq, Feat) Batch of sequences\nHidden State (Batch, Hidden) Memory at a specific time step\nModel Output (Batch, Seq, Vocab) Output distribution at each step\n1 # Example: Batch of 16 text snippets, each 25 characters long.\n Python\n2 # We embed each character into a 32-dim vector.\n3 x_embedded = torch.randn(16, 25, 32)  # (Batch, Seq, Feat)\nCollege of Engineering, SUSTech 11 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 14,
+    "text": "Using nn.RNN: Initialization & Forward\n1 # 1. Initialization (__init__)\n Python\n2 # input_size:  Dimension of each element in the sequence (e.g., embed_dim)\n3 # hidden_size: Dimension of the memory/hidden state\n4 # batch_first: If True, input shape is (Batch, Seq, Feature)\n5 rnn = nn.RNN(input_size=10, hidden_size=20, batch_first=True)\n6\n7 # 2. The Forward Pass\n8 # x shape: (Batch, Seq_Len, Input_Size)\n9 # out shape: (Batch, Seq_Len, Hidden_Size) -> Hidden state for EVERY step\n10 # hn  shape: (Num_Layers, Batch, Hidden_Size) -> Hidden state for LAST step only\n11 out, hn = rnn(x)\nTensor What it represents\nout The “history” of hidden states across all time steps.\nhn The final “summary” used for prediction/classification.\nCollege of Engineering, SUSTech 12 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 15,
+    "text": "Under the Hood: The Recurrence Loop\nHow does nn.RNN  work internally? It’s just a for-loop over the sequence!\n1 # Conceptual PyTorch Implementation\n Python\n2 def forward(x, h_0):\n3     # x: (Batch, Seq_Len, Dim)\n4     outputs = []\n5     h_t = h_0\n6     for t in range(seq_len):\n7         x_t = x[:, t, :] # Current step\n8         h_t = torch.tanh(W_ih @ x_t + b_ih + W_hh @ h_t + b_hh)\n9         outputs.append(h_t)\n10\n11     return torch.stack(outputs, dim=1), h_t\nCollege of Engineering, SUSTech 13 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 16,
+    "text": "Building a Sentiment Classifier\nIn classification, we typically “squeeze” the sequence into a single vector using the last \nhidden state.\n1 class RNNClassifier(nn.Module):\n Python\n2     def __init__(self, vocab_size, embed_dim, hidden_dim):\n3         super().__init__()\n4         self.embedding = nn.Embedding(vocab_size, embed_dim)\n5         self.rnn       = nn.RNN(embed_dim, hidden_dim, batch_first=True)\n6         self.fc        = nn.Linear(hidden_dim, 2)\n7     def forward(self, x):\n8         # 1. Embed words: (B, S) -> (B, S, E)\n9         x = self.embedding(x)\n10         # 2. Process sequence: Return (out, hn)\n11         _, hn = self.rnn(x)\n12         # 3. Predict using LAST hidden state: (1, B, H) -> (B, H)\n13         return self.fc(hn.squeeze(0))\nCollege of Engineering, SUSTech 14 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 17,
+    "text": "Data Prep: Why Padding?\nSentences have different lengths, but PyTorch requires rectangular tensors  for \nbatching.\n1 import torch\n Python\n2 from torch.nn.utils.rnn import pad_sequence\n3\n4 sequences = [torch.tensor([1, 2, 3]), torch.tensor([4, 5])]\n5 # Pad to max length (3)\n6 padded = pad_sequence(sequences, batch_first=True, padding_value=0)\n7 # Result: [[1, 2, 3], [4, 5, 0]]\nRow Sequence\n1 \"The movie was great\"\n2 \"Terrible movie! <PAD> <PAD>\"\nCollege of Engineering, SUSTech 15 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 18,
+    "text": "Lab Tasks\nComplete the exercises in lab4/ ."
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 19,
+    "text": "Dataset Intro: SST-2\nThe Stanford Sentiment Treebank (SST-2) is the industry-standard benchmark for \nBinary Sentiment Classification.\n• Sentiment Analysis (detecting if text is happy/sad, positive/negative).\n• Task Type: Classification (input text and output wether it is positive or negative).\n• Source: Movie reviews from Rotten Tomatoes.\n• Labels: 0 = Negative, 1 = Positive.\n• Size:  67,000 sentences.\nSentence Label\n\"a visually stunning masterpiece\" 1\n\"a complete waste of time\" 0\nCollege of Engineering, SUSTech 17 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 20,
+    "text": "Lab 4 Exercises\nTask 1: Warm-up - Sequence Shapes ( lab4_warmup.py ) [40 points]\n• Complete the shape verification in the script.\n• Understand the relationship between output  and hn .\nTask 2: RNN Sentiment Classifier (lab4_rnn.py ) [60 points]\n• Complete the SentimentRNN  class and the forward  pass.\n• Understand padding implementation and the use of Pre-padding.\nCollege of Engineering, SUSTech 18 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 21,
+    "text": "Guide: Implementing GRU (Bonus)\nGRU is a variant of RNN that uses gates to control the flow of information.\nRefer to: https://zh.d2l.ai/chapter_recurrent-modern/gru.html\nThe mathematical equations for CustomGRUCell :\n1. Gates: 𝑟𝑡 = 𝜎(𝑊𝑟 ⋅ [ℎ𝑡−1 , 𝑥𝑡 ] + 𝑏𝑟) (Reset Gate)\n𝑧𝑡 = 𝜎(𝑊𝑧 ⋅ [ℎ𝑡−1 , 𝑥𝑡 ] + 𝑏𝑧) (Update Gate)\n2. Candidate & State Update: ̃ℎ𝑡 = tanh(𝑊 ⋅ [𝑟𝑡 ⋅ ℎ𝑡−1 , 𝑥𝑡 ] + 𝑏) (Candidate)\nℎ𝑡 = (1 − 𝑧𝑡 ) ⋅ ℎ𝑡−1 + 𝑧𝑡 ⋅ ̃ℎ𝑡 (Final)\nTask 3 (Optional): GRU Implementation ( lab4_gru.py ) [Bonus]\n• Complete the CustomGRUCell  and SentimentGRU .\n• Evaluate performance on Long vs. Short reviews.\nCollege of Engineering, SUSTech 19 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 22,
+    "text": "Guide: Implementing GRU (Bonus)\n• Analyze how GRU handles different sequence lengths.\nCollege of Engineering, SUSTech 20 / 20"
+  },
+  {
+    "pdf_name": "lab4-rnn.pdf",
+    "page_no": 23,
+    "text": "Thanks for Listening!"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 1,
+    "text": "LAB 9: LoRA & Fine-Tuning\nCOE 201 - AI Large Models, Spring 2026\n2026-05-17\nCollege of Engineering, SUSTech\nOffice Hour: Thursday, 14:30-15:30 @ 3rd Research Building, Room 610"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 2,
+    "text": "Outline\nSupervised Fine-Tuning (SFT) . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1\nLoRA: Low-Rank Adaptation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 9\nThe PEFT Library . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 15\nLab 9 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 21\nCollege of Engineering, SUSTech 0 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 3,
+    "text": "Supervised Fine-Tuning (SFT)"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 4,
+    "text": "The Modern LLM Pipeline\nBased on Qwen2 Tech Report: https://arxiv.org/pdf/2407.10671\n1. Pre-Training\n• 7T Tokens (Web data)\n• Causal LM\n• Foundational Knowledge\nBase Model\n→\n2. Post-Training\n2.1: SFT\n• 500k+ Quality QA Pairs\n• Multi-task Tuning\n• Instruction Following\nSFT Model\n→\n2.2: Alignment\n• Preference Learning\n• Optimization (DPO)\n• Human Alignment\nInstruct Model\n• Base models  (e.g. Qwen) are released by vendors; pre-training costs millions of USD.\n• This Lab: We focus on Post-Training (SFT & Alignment) using LoRA (Low-cost fine-tuning).\nCollege of Engineering, SUSTech 2 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 5,
+    "text": "SFT: Learning to Follow Instructions\nBase models are trained to be “completion machines”, while SFT models are “instruc-\ntion followers”.\nBase Model (Completion)\nUser: “What is the capital of France?”\nModel: “France is a country in Europe. It has \nmany famous landmarks… ”\nProbabilistic continuation of web text\nSFT Model (Instruction)\nUser: “What is the capital of France?”\nModel: “The capital of France is Paris. ”\nGoal-oriented helpful response\nCore Content of SFT Data (Much smaller than Pre-Training, but higher quality):\n• Diversity: Covers 100+ tasks (coding, math, creative writing, reasoning).\n• Quality: High-quality, human-curated and synthetic responses.\n• Control: Teaches the model when to stop and how to format output.\nCollege of Engineering, SUSTech 3 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 6,
+    "text": "SFT Data: From JSON to ChatML\nModern SFT uses a structured conversation format, which is then serialized into a \nspecific Chat Template (like ChatML used by Qwen).\nMessages List (JSON)\n[ JSON\n  {\"role\": \"system\", \"content\": \"You are a assistant.\"},\n  {\"role\": \"user\", \"content\": \"Classify: Great movie!\"},\n  {\"role\": \"assistant\", \"content\": \"Positive\"}\n]\n→\nChat Template Formatted\n<|im_start|>system Text\nYou are a assistant.<|im_end|>\n<|im_start|>user\nClassify: Great movie!<|im_end|>\n<|im_start|>assistant\nPositive<|im_end|>\nRecap of Lab 7: Modern workflows use tokenizer.apply_chat_template()  to automatically convert \nJSON messages into the model’s specific formatting structure.\nCollege of Engineering, SUSTech 4 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 7,
+    "text": "The Alpaca Dataset: Synthetic SFT Data\nStanford’s Alpaca project (2023) introduced an instruction-following dataset.\nSelf-Instruct Dataset\n• 52k (instruction, response) pairs\n• Generated by GPT-3.5\n• Cost less than $600 to generate\n• instruction : describes the task the \nmodel should perform.\n• input : context or input for the task.\n• output : the answer to the instruction.\n• text : formatted prompt (can be replaced \nby chat template).\nExample:\n1 { JSON\n2     \"instruction\": \"Create a classification task by \nclustering the given list of items.\",\n3     \"input\": \"Apples, oranges, bananas, strawberries, \npineapples\",\n4     \"output\": \"Class 1: Apples, Oranges\\nClass 2: Bananas, \nStrawberries\\nClass 3: Pineapples\",\n5\n    \"text\": \"Below is an instruction that describes a task, \npaired with an input that provides further context. \nWrite a response that appropriately completes the \nrequest. ........ [omitted for brevity] ........\",\n6 }\nCollege of Engineering, SUSTech 5 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 8,
+    "text": "SFT: Basic Training Loop\nLoss: Cross Entropy on Response tokens\nℒ︀SFT = − ∑\n𝑡∈ Response\nlog 𝑃(𝑦𝑡 | 𝑦<𝑡, Prompt)\nComputed only on Response (Prompt is masked).\n1 # Training loop (simplified)\n Python\n2 for batch in dataloader:\n3     # Teacher forcing: predict each token\n4     # given all previous tokens\n5     logits = model(batch[\"input_ids\"])\n6     # loss on (predition, shifted target)\n7     loss = cross_entropy(logits[:, :-1, :], labels[:, 1:])\n8     loss.backward()\n9     optimizer.step()\nTeacher Forcing Training\n• Uses ground truth past tokens, not \nmodel’s own predictions.\n• Enable stable, parallel computation.\nLabel Shift & Prompt Masking\nPre-training predicts all tokens. SFT pre -\ndicts only the response.\nInput: <|im_start|>user Hi<|im_end|> <|im_start|>asst \nHello!<|im_end|>\nLabel: <pad><pad><pad><pad>Hello!<|im_end|>\nCollege of Engineering, SUSTech 6 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 9,
+    "text": "Downstream Fine-Tuning\nPre-trained models are general-purpose \n— they know a bit about everything, but \nmay lack expertise in your specific domain:\n• Medical / Legal: specialized terminology \nthe model rarely saw.\n• Internal Data : company docs, propri -\netary APIs, private knowledge.\n• etc.\nSolution: Fine-tune the model on our \nown domain-specific data using SFT!\n USER\nTranslate ‘Default’ (Finance)\n PRE-TRAINED\n默认\n FINE-TUNED (FINANCE)\n违约\nAn example of general-purpose model \nvs. domain-specific fine-tuned model.\nCollege of Engineering, SUSTech 7 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 10,
+    "text": "The Full Parameter Problem\nWhy don’t we just update all weights for every task?\n Memory Wall\nFull gradients and optimizer \nstates must be stored for every \nparameter.\n• Model (7B):  14 GB (FP16)\n• Optimizer (Adam):  28-84 GB\n• Total:  40-100 GB VRAM\n→ Needs high-end A100/H100.\n Storage Wall\nEach fine-tuned model is a com-\nplete copy of the original.\n• 1 task: 14 GB\n• 10 tasks: 140 GB\n• 100 tasks: 1.4 TB\n→ Hard to deploy many special -\nized models.\n Catastrophic For -\ngetting\nUpdating all weights shifts the \nmodel’s manifold too far.\n• Loses general knowledge.\n• Overfits to small SFT datasets.\nCan we fine-tune with < 1% of the parameters?\nCollege of Engineering, SUSTech 8 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 11,
+    "text": "LoRA: Low-Rank Adaptation\nFreeze the main model, train a tiny bypass."
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 12,
+    "text": "The Core Idea of LoRA\nFor any pre-trained linear layer 𝑊 ∈ ℝ𝑑×𝑘, full fine-tuning learns an update Δ𝑊 :\nℎ = 𝑊 ′𝑥 = (𝑊 + Δ𝑊)𝑥, where 𝑊 ∈ ℝ𝑑×𝑘 and Δ𝑊 ∈ ℝ𝑑×𝑘\nKey Insight of LoRA: The update Δ𝑊  has a low intrinsic rank — it doesn’t need \nall 𝑑 × 𝑘 degrees of freedom. We can approximate it with two much smaller matrices:\nΔ𝑊 ≈ 𝐵𝐴, where 𝐴 ∈ ℝ𝑟×𝑘, 𝐵 ∈ ℝ𝑑×𝑟, 𝑟 ≪ min(𝑑, 𝑘)\nSo LoRA freezes 𝑊  and injects additional trainable 𝐴, 𝐵 as a bypass:\nℎ = 𝑊⏟\nfrozen\n𝑥 + 𝐵𝐴⏟\ntrainable\n𝑥\nCollege of Engineering, SUSTech 10 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 13,
+    "text": "LoRA: Efficiency vs. Performance\nLoRA v.s. Full Fine-Tuning\nWith ~0.4% trainable parameters, LoRA \nSFT can achieve a similar performance.\nFull Fine-Tuning\nUpdate all 𝑑 × 𝑘 parameters.\ne.g., 4096 × 4096 = 16.8𝑀 params per layer\nLoRA (𝑟 = 8)\nUpdate only (𝑑 + 𝑘)× 𝑟 parameters.\ne.g., (4096 + 4096)× 8 = 65.5𝐾 params → \n256 times fewer\nModel performance on domain-specific tasks\n(Baseline v.s. Full-parameter SFT v.s. LoRA)\nSource\nCollege of Engineering, SUSTech 11 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 14,
+    "text": "LoRA Initialization Strategy\nThe initial state must not change the model’s output:\n1 class LoRALinear(nn.Module):\n Python\n2     def __init__(self, linear, r=8, alpha=8):\n3         super().__init__()\n4         self.linear = linear\n5         self.scaling = alpha / r\n6\n7         # A: random init (Kaiming)\n8         self.lora_A = nn.Parameter(torch.empty(r, in_features))\n9         nn.init.kaiming_uniform_(self.lora_A)\n10\n11         # B: zero init => delta_W = BA = 0\n12         self.lora_B = nn.Parameter(torch.zeros(out_features, r))\n13\n14         # Freeze original weights\n15         linear.weight.requires_grad_(False)\nWhy 𝐵 = 0?\nAt initialization:\nΔ𝑊 = 𝐵𝐴 = 0 ⋅ 𝐴 = 0\nThe model starts behaving exactly \nlike the original. Training then grad-\nually learns the correction Δ𝑊 .\nCollege of Engineering, SUSTech 12 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 15,
+    "text": "The Scaling Factor\nThe LoRA output is scaled by 𝛼/𝑟:\n𝑦 = 𝑊𝑥 + (𝛼/𝑟)𝐵𝐴𝑥\n𝛼 (lora_alpha)\nA fixed hyperparameter controlling the overall \nmagnitude of the LoRA update.\nCommon values: 16, 32.\n𝑟 (rank)\nControls the expressiveness of the adaptation.\nHigher 𝑟 = more capacity but more parameters.\nCommon values: 4, 8, 16, 64.\nPractical tip: Setting 𝛼 = 2 × 𝑟 is a common starting point. This makes the scaling \nfactor = 2, giving the LoRA path moderate influence.\nCollege of Engineering, SUSTech 13 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 16,
+    "text": "Recap: Attention & LoRA Targets\nAttention Mechanism: Attn(𝑄, 𝐾, 𝑉 )= softmax(𝑄𝐾𝑇\n√𝑑𝑘\n)𝑉\nwhere 𝑄 = 𝑋𝑊𝑞, 𝐾 = 𝑋𝑊𝑘, 𝑉 = 𝑋𝑊𝑣, and the final output uses 𝑊𝑜.\nLoRA can be used on any linear layer. Where does LoRA attach?\nStandard LoRA Targets\n• 𝑊𝑞 (q_proj ): Query projection\n• 𝑊𝑣 (v_proj ): Value projection\nAdapting just 𝑄 and 𝑉  is the industry stan-\ndard balance of efficiency and performance.\nPossible Extended Targets\n• 𝑊𝑘 (k_proj ): Key projection\n• 𝑊𝑜 (o_proj ): Output projection\n• FFN layers (SwiGLU/MLP, …)\nAll linear layers, uses more parameters.\nCollege of Engineering, SUSTech 14 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 17,
+    "text": "The PEFT Library\nHugging Face’s standard toolkit for parameter-efficient fine-tuning."
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 18,
+    "text": "Inspecting the Model Architecture\nBefore applying LoRA, we must identify the names of the target layers in the model:\n1 from transformers import AutoModelForCausalLM\n Python\n2 model = AutoModelForCausalLM.from_pretrained(\"Qwen/Qwen2.5-0.5B\")\n3 print(model)  # to get the model architecture, and the names of the linear layers\n4 \"\"\"\n5 Qwen2ForCausalLM(\n6   (model): Qwen2Model(\n7       ...\n8           (q_proj): Linear(...)\n9           (v_proj): Linear(...)\n10           ...\n11 \"\"\"\nGoal: Find the names of the Linear  modules you want to adapt (e.g., q_proj , \nv_proj ). These names vary between model architectures (Llama, Qwen, etc.).\nCollege of Engineering, SUSTech 16 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 19,
+    "text": "PEFT: Injecting Adapters\nHugging Face peft  provides an interface to wrap your model with LoRA adapters:\n1 from peft import LoraConfig, get_peft_model\n Python\n2\n3 # 1. Define configuration\n4 lora_config = LoraConfig(\n5     r=8,\n6     target_modules=[\"q_proj\", \"v_proj\"], # Match the names from print(model)\n7 )\n8 # 2. Wrap the model\n9 model = get_peft_model(model, lora_config)\n10 model.print_trainable_parameters()\n11 # trainable params: 1.04M || all params: 614M || 0.17%\nKey Insight: peft  automatically freezes the base model and attaches the bypass \nmatrices to the modules specified in target_modules .\nCollege of Engineering, SUSTech 17 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 20,
+    "text": "Advanced: Targeting Specific Layers\nSometimes we only want to adapt the high-level semantic layers  (e.g., the last 4 \nlayers) instead of the whole model. This is controlled via layers_to_transform .\n1 from peft import LoraConfig, get_peft_model\n Python\n2\n3 # Qwen2.5-0.5B has 24 layers (indexed 0 to 23)\n4 config = LoraConfig(\n5     r=16,\n6     target_modules=[\"q_proj\", \"v_proj\"],\n7     # Apply LoRA ONLY to the last 4 layers (20, 21, 22, 23)\n8     layers_to_transform=list(range(20, 24)),\n9 )\n10 model = get_peft_model(base_model, config)\nWhy?: The initial layers often capture general language features, while the final layers are more \ntask-specific. Targeting only the end can save even more memory!\nCollege of Engineering, SUSTech 18 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 21,
+    "text": "The Training Loop with Hugging Face Trainer\n1 from transformers import Trainer, TrainingArguments, DataCollatorForLanguageModeling\n Python\n2 # 1. Training Configuration\n Python\n3 training_args = TrainingArguments(\n4     output_dir=\"./lora_output\",\n5     num_train_epochs=1,\n6     per_device_train_batch_size=4,\n7     gradient_accumulation_steps=4,\n8     learning_rate=2e-4,\n9     fp16=True,\n10 )\n11 # 2. Data Collator & Trainer\n Python\n12 data_collator = DataCollatorForLanguageModeling(\n13     tokenizer=tokenizer, mlm=False\n14 )\n15 trainer = Trainer(\n16     model=model,\n17     args=training_args,\n18     train_dataset=tokenized_dataset,\n19     data_collator=data_collator,\n20 )\n21 trainer.train()\nLR Tip: LoRA updates are small, so use a larger LR (2 × 10−4) compared to full fine-\ntuning (2 × 10−5).\nCollege of Engineering, SUSTech 19 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 22,
+    "text": "Saving and Loading Adapters\nLoRA adapters are tiny — only the trained 𝐴 and 𝐵 matrices are saved:\n1 # Save only the adapter (tiny!)\n Python\n2 model.save_pretrained(\"./my_lora_adapter\")\n3 # Disk usage: ~4 MB (vs ~1 GB for full model)\n4\n5 #pause\n6 # Load base model + adapter\n7 base_model = AutoModelForCausalLM.from_pretrained(\n8     \"Qwen/Qwen2.5-0.5B\"\n9 )\n10 model = PeftModel.from_pretrained(\n11     base_model,\n12     \"./my_lora_adapter\"\n13 )\nBenefits of Small Adapters\n• Storage:  4 MB vs  1 GB per model\n• Sharing: Upload adapters to HF Hub\n• Composing: Swap adapters for differ -\nent tasks on the same base model\n• Merging: Combine adapter into base \nweight for zero-overhead inference\nCollege of Engineering, SUSTech 20 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 23,
+    "text": "Lab 9 Exercises\nImplement LoRA from scratch and fine-tune a real model."
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 24,
+    "text": "Lab 9 Tasks\nTo save time and disk space, we have provided shared models and datasets on some \nAutoDL region storage.\n1. Server Selection\n• 地区: 西北 B区  or 北京 B区 , 镜像：PyTorch 2.8；其他地区需要手动下载模型和数据\n• pip install transformers peft datasets accelerate matplotlib numpy\n• export HF_ENDPOINT=https://hf-mirror.com  before run script\n• GPU: RTX 4090, RTX 5090, or vGPU 32G\n2. Link Shared Assets\nRun the following command in your lab directory to link the pre-downloaded models and \ndata: ln -s /root/autodl-fs/COE201_lab/lab9/* .\nCollege of Engineering, SUSTech 22 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 25,
+    "text": "Lab 9 Tasks\nTask 1: LoRA Layer from Scratch ( lab9_lora_layer.py ) [40 points]\n• Implement the LoRALinear : freeze original weights, and create 𝐴 & 𝐵 matrices with \ncorrect initialization.\n• Implement the forward pass: 𝑦 = 𝑊𝑥 + (𝛼/𝑟)𝐵𝐴𝑥.\n• Use inject_lora  to wrap a simple model and verify:\n‣ Original weights are frozen.\n‣ LoRA starts as identity (𝐵 = 0 → Δ𝑊 = 0).\n‣ Trainable parameter count is correct.\nCollege of Engineering, SUSTech 23 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 26,
+    "text": "Lab 9 Tasks\nTask 2: SFT Fine-Tuning with LoRA (lab9_sft_finetune.py ) [30 points]\n• Load the Alpaca dataset and tokenize it into the instruction format.\n• Use peft  to apply LoRA to Qwen2.5-0.5B.\n• Train the model (3 epochs by default) using the Hugging Face Trainer .\n• Generate sample output before and after training.\nTry the Chatbot: Once Task 2 is done, run lab9_chatbot.py  to chat with your fine-tuned \nmodel and compare it with the base model!\nCollege of Engineering, SUSTech 24 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 27,
+    "text": "Lab 9 Tasks\nTask 3: Manual LoRA Weight Merging (lab9_merge_lora.py ) [30 points]\n• Load the base model and the LoRA adapter safetensors saved in Task 2.\n• Manually compute 𝑊merged = 𝑊base + (𝐵𝐴)(𝛼/𝑟) and update the base weights.\n• Prove that your manually merged model achieves the fine-tuned output with zero \ninference overhead.\nCollege of Engineering, SUSTech 25 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 28,
+    "text": "Lab 9 Tasks\nTask 4: Chatbot Performance Tuning [Bonus]\nThis may take much more time to train, so only if you have finished task 1-3.\n• Goal: Train a chatbot that follows complex instructions well.\n• You are supposed to understand the full skeleton code in lab9-sft-finetune.py  \nand try to optimize its settings (not only code snippet you finished in task 2).\n• Experiment with:\n‣ Increasing dataset size (e.g., train[:10000] )\n‣ Increasing epochs to train.\n‣ Tuning LoRA 𝑟 and target_modules .\n‣ etc…\nCollege of Engineering, SUSTech 26 / 26"
+  },
+  {
+    "pdf_name": "lab9-lora-finetune.pdf",
+    "page_no": 29,
+    "text": "Happy Coding!"
+  }
+]

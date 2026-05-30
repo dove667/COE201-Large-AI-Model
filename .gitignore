@@ -1,0 +1,54 @@
+# project
+RAG/
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+
+# Model & data caches
+model_cache/
+data_cache/
+
+# Training outputs
+lab9_output/
+lab10_qlora_output/
+lab9_lora_adapter/
+lab10_qlora_adapter/
+
+# Datasets
+*.tsv
+data/
+*.pth
+*.pt
+
+# Plots & images output
+*.png
+*.jpg
+!assets/
+*.txt
+/Labs/lab11/coe201_handout/*
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Package locks
+uv.lock
+poetry.lock
+
+# Others
+*.zip
+*.tar.gz
